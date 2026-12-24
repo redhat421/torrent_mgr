@@ -325,6 +325,44 @@ td.reason { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-s
 .toast.show { display: block; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
 .empty { text-align: center; padding: 28px; color: var(--muted); }
+body.offline button.action-btn,
+button.action-btn:disabled {
+  opacity: 0.38;
+  filter: grayscale(1);
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.offline-splash {
+  position: fixed; inset: 0; z-index: 100;
+  display: none; align-items: center; justify-content: center; padding: 20px;
+  background: rgba(11, 15, 23, 0.8);
+  backdrop-filter: blur(4px);
+}
+.offline-splash.show { display: flex; }
+.offline-card {
+  width: 100%; max-width: 460px;
+  background: var(--bg2); border: 1px solid rgba(242, 95, 110, 0.55);
+  border-radius: 12px; padding: 22px 24px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+}
+.offline-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.offline-dot {
+  width: 11px; height: 11px; border-radius: 50%; background: var(--red);
+  box-shadow: 0 0 0 4px rgba(242, 95, 110, 0.22);
+  animation: pulse-red 1.8s infinite;
+}
+@keyframes pulse-red {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.92); }
+}
+.offline-card h2 { margin: 0; font-size: 18px; color: var(--text); }
+.offline-card p { margin: 6px 0; color: var(--muted); font-size: 13px; }
+.offline-detail {
+  margin: 10px 0 16px; padding: 8px 10px; border-radius: 6px;
+  background: var(--bg3); border: 1px solid var(--border);
+  font-size: 12px; color: #ffb3bc; word-break: break-word;
+}
+.offline-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 </style>
 </head>
 <body>
@@ -337,13 +375,20 @@ td.reason { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-s
     <span class="pill" id="pill-poll">Last poll: —</span>
   </div>
   <div class="header-right">
-    <button id="btn-pause" onclick="togglePause()">Pause</button>
-    <button onclick="postAction('/api/control/cycle', {}, 'Triggered reconciliation cycle')">Run Cycle</button>
-    <button onclick="postAction('/api/control/refresh-ator', {}, 'Refreshed ATor swarm catalog')">Refresh ATor</button>
+    <button id="btn-pause" class="action-btn" onclick="togglePause()">Pause</button>
+    <button class="action-btn" onclick="postAction('/api/control/cycle', {}, 'Triggered reconciliation cycle')">Run Cycle</button>
+    <button class="action-btn" onclick="postAction('/api/control/refresh-ator', {}, 'Refreshed ATor swarm catalog')">Refresh ATor</button>
   </div>
 </header>
 
 <div class="wrap">
+  <div class="banner err" id="offline-banner">
+    <span id="offline-banner-text">Backend connection lost — showing last known state (actions disabled).</span>
+    <span style="display:flex;gap:6px;flex-shrink:0">
+      <button type="button" class="sm" onclick="refresh()">Retry Now</button>
+      <button type="button" class="sm" onclick="showOfflineSplash()">Details</button>
+    </span>
+  </div>
   <div class="banner err" id="err-banner"><span id="err-text"></span></div>
   <div class="banner info" id="note-banner"><span id="note-text"></span><span id="uptime-text" class="mono"></span></div>
 
@@ -450,12 +495,28 @@ td.reason { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-s
     <form id="settings-form" onsubmit="saveSettings(event)">
       <div class="settings-grid" id="settings-fields"></div>
       <div style="margin-top:12px;display:flex;gap:10px;align-items:center">
-        <button type="submit" class="primary">Save Settings</button>
-        <button type="button" onclick="populateSettings(lastSnap, true)">Reset Form</button>
+        <button type="submit" class="primary action-btn">Save Settings</button>
+        <button type="button" class="action-btn" onclick="populateSettings(lastSnap, true)">Reset Form</button>
         <span class="sub" id="settings-hint">Updates take effect immediately and persist to config if configured.</span>
       </div>
     </form>
   </section>
+</div>
+
+<div class="offline-splash" id="offline-splash" role="alertdialog" aria-modal="true" aria-labelledby="offline-title">
+  <div class="offline-card">
+    <div class="offline-head">
+      <span class="offline-dot"></span>
+      <h2 id="offline-title">Backend Connection Lost</h2>
+    </div>
+    <p>Unable to reach the torrent manager server. Retrying automatically every 5 seconds; this message will close automatically once contact is reestablished.</p>
+    <p id="offline-last-contact" class="mono">Last contact: never</p>
+    <div class="offline-detail mono" id="offline-error-detail">Connection failed</div>
+    <div class="offline-actions">
+      <button type="button" onclick="dismissOfflineSplash()">Dismiss &amp; View Last Known State</button>
+      <button type="button" class="primary" onclick="refresh()">Retry Now</button>
+    </div>
+  </div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -465,6 +526,10 @@ let lastSnap = null;
 let currentTab = 'active';
 let settingsInitialized = false;
 let lastAtorOptsSig = '';
+let backendDisconnected = false;
+let splashDismissed = false;
+let lastContactAt = null;
+let refreshInFlight = false;
 
 function esc(s) {
   return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -510,7 +575,76 @@ function switchTab(tab) {
   document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + tab));
 }
 
+function syncActionButtons() {
+  document.body.classList.toggle('offline', backendDisconnected);
+  document.querySelectorAll('button.action-btn').forEach(btn => {
+    btn.disabled = backendDisconnected;
+  });
+}
+
+function updateOfflineMeta(errMsg) {
+  const contactText = lastContactAt
+    ? 'Last contact: ' + fmtAgo(lastContactAt) + ' (' + fmtTime(lastContactAt) + ')'
+    : 'Last contact: never';
+  const contactEl = document.getElementById('offline-last-contact');
+  if (contactEl) contactEl.textContent = contactText;
+  if (errMsg) {
+    const det = document.getElementById('offline-error-detail');
+    if (det) det.textContent = errMsg;
+  }
+  const bannerText = document.getElementById('offline-banner-text');
+  if (bannerText) {
+    bannerText.textContent =
+      'Backend connection lost (' + (lastContactAt ? 'last contact ' + fmtAgo(lastContactAt) : 'never connected') +
+      ') — showing last known state. All action buttons are disabled.';
+  }
+}
+
+function setDisconnected(errMsg) {
+  const wasConnected = !backendDisconnected;
+  backendDisconnected = true;
+  if (wasConnected) {
+    splashDismissed = false;
+  }
+  const pill = document.getElementById('pill-status');
+  pill.textContent = 'Disconnected';
+  pill.className = 'pill err';
+  updateOfflineMeta(errMsg || 'Unable to reach backend');
+  document.getElementById('offline-splash').classList.toggle('show', !splashDismissed);
+  document.getElementById('offline-banner').classList.toggle('show', splashDismissed);
+  syncActionButtons();
+}
+
+function setConnected() {
+  const wasDisconnected = backendDisconnected;
+  backendDisconnected = false;
+  splashDismissed = false;
+  lastContactAt = Date.now() / 1000;
+  document.getElementById('offline-splash').classList.remove('show');
+  document.getElementById('offline-banner').classList.remove('show');
+  syncActionButtons();
+  if (wasDisconnected) {
+    showToast('Connection to backend reestablished');
+  }
+}
+
+function dismissOfflineSplash() {
+  splashDismissed = true;
+  document.getElementById('offline-splash').classList.remove('show');
+  if (backendDisconnected) {
+    document.getElementById('offline-banner').classList.add('show');
+  }
+}
+
+function showOfflineSplash() {
+  if (!backendDisconnected) return;
+  splashDismissed = false;
+  document.getElementById('offline-banner').classList.remove('show');
+  document.getElementById('offline-splash').classList.add('show');
+}
+
 async function postAction(url, body, okMsg) {
+  if (backendDisconnected) return;
   try {
     const r = await fetch(url, {
       method: 'POST',
@@ -522,7 +656,11 @@ async function postAction(url, body, okMsg) {
     if (okMsg) showToast(okMsg);
     await refresh();
   } catch (e) {
-    showToast('Error: ' + e.message);
+    if (e instanceof TypeError) {
+      setDisconnected(e.message);
+    } else {
+      showToast('Error: ' + e.message);
+    }
   }
 }
 
@@ -601,8 +739,8 @@ function renderActive(rows) {
                   (r.pinned ? '<span class="badge b-pinned">pinned</span>' : '');
     const zeroBytes = r.state !== 'Seeding' && r.total_done_bytes === 0 && (r.all_time_download_bytes || 0) === 0 && r.progress === 0;
     const actions = r.managed
-      ? `<button class="sm" onclick="postAction('/api/torrent/${r.btih}/pin', {}, 'Toggled pin')">${r.pinned ? 'Unpin' : 'Pin'}</button> ` +
-        `<button class="sm danger" data-btih="${esc(r.btih)}" data-name="${esc(r.name)}" data-zero-bytes="${zeroBytes ? '1' : '0'}" onclick="removeTorrentBtn(this)">Remove</button>`
+      ? `<button class="sm action-btn" onclick="postAction('/api/torrent/${r.btih}/pin', {}, 'Toggled pin')">${r.pinned ? 'Unpin' : 'Pin'}</button> ` +
+        `<button class="sm danger action-btn" data-btih="${esc(r.btih)}" data-name="${esc(r.name)}" data-zero-bytes="${zeroBytes ? '1' : '0'}" onclick="removeTorrentBtn(this)">Remove</button>`
       : '<span class="sub">read-only</span>';
     return `<tr>
       <td><span class="badge b-${esc(r.state)}">${esc(r.state)}</span>${flags}</td>
@@ -618,6 +756,7 @@ function renderActive(rows) {
       <td>${actions}</td>
     </tr>`;
   }).join('');
+  syncActionButtons();
 }
 
 function renderCandidates(rows) {
@@ -638,8 +777,9 @@ function renderCandidates(rows) {
     <td class="mono">${c.anna_score != null ? Number(c.anna_score).toFixed(1) : '—'}</td>
     <td class="mono">${esc(c.group)}/${esc(c.source)}</td>
     <td class="name" title="${esc(c.name)}">${esc(c.name)}</td>
-    <td><button class="sm primary" onclick="postAction('/api/torrent/${c.btih}/add', {}, 'Added torrent')">Add Now</button></td>
+    <td><button class="sm primary action-btn" onclick="postAction('/api/torrent/${c.btih}/add', {}, 'Added torrent')">Add Now</button></td>
   </tr>`).join('');
+  syncActionButtons();
 }
 
 function renderHistory() {
@@ -671,9 +811,10 @@ function renderHistory() {
       <td class="mono">${r.retry_count}</td>
       <td class="reason" title="${esc(r.removal_reason || '')}">${esc(r.removal_reason || '—')}</td>
       <td class="mono">${timeInfo}</td>
-      <td>${canRetry ? `<button class="sm" onclick="postAction('/api/torrent/${r.btih}/retry', {}, 'Marked eligible for retry')">Retry</button>` : '—'}</td>
+      <td>${canRetry ? `<button class="sm action-btn" onclick="postAction('/api/torrent/${r.btih}/retry', {}, 'Marked eligible for retry')">Retry</button>` : '—'}</td>
     </tr>`;
   }).join('');
+  syncActionButtons();
 }
 
 function renderEvents(events) {
@@ -735,8 +876,8 @@ function renderMultiselect(f, selectedList, atorOpts, countsMap) {
       `<div class="ms-head">` +
         `<span class="ms-meta">${esc(metaText)}</span>` +
         `<span class="ms-actions">` +
-          `<button type="button" class="sm" onclick="setAllMs('${f.k}', true)">All</button>` +
-          `<button type="button" class="sm" onclick="setAllMs('${f.k}', false)">Clear</button>` +
+          `<button type="button" class="sm action-btn" onclick="setAllMs('${f.k}', true)">All</button>` +
+          `<button type="button" class="sm action-btn" onclick="setAllMs('${f.k}', false)">Clear</button>` +
         `</span>` +
       `</div>` +
       `<div class="ms-list">${itemsHtml}</div>` +
@@ -812,6 +953,7 @@ function populateSettings(snap, force = false) {
     }
     return `<div class="field"><label>${esc(f.label)}</label><input type="number" step="${f.step || 'any'}" name="${f.k}" value="${esc(val)}"></div>`;
   }).join('');
+  syncActionButtons();
 }
 
 function refreshMultiselectOptions(snap) {
@@ -864,11 +1006,16 @@ async function saveSettings(e) {
 }
 
 async function refresh() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 4500);
   try {
-    const r = await fetch('/api/status');
+    const r = await fetch('/api/status', { signal: controller.signal, cache: 'no-store' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const s = await r.json();
     lastSnap = s;
+    setConnected();
 
     const pill = document.getElementById('pill-status');
     if (s.last_error) {
@@ -938,10 +1085,15 @@ async function refresh() {
     renderHistory();
     renderEvents(s.events || []);
     populateSettings(s);
+    syncActionButtons();
   } catch (e) {
-    const pill = document.getElementById('pill-status');
-    pill.textContent = 'Disconnected';
-    pill.className = 'pill err';
+    const msg = e && e.name === 'AbortError'
+      ? 'Request timed out waiting for backend'
+      : (e && e.message ? e.message : 'Unable to reach backend');
+    setDisconnected(msg);
+  } finally {
+    clearTimeout(timeoutId);
+    refreshInFlight = false;
   }
 }
 

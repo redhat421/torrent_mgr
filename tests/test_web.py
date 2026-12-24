@@ -37,6 +37,9 @@ class TestStatusWebServer(unittest.TestCase):
                     self.assertIn("Deluge ATor Manager", html)
                     self.assertIn("renderMultiselect", html)
                     self.assertIn("exclude_groups", html)
+                    self.assertIn('id="offline-splash"', html)
+                    self.assertIn("dismissOfflineSplash", html)
+                    self.assertIn("syncActionButtons", html)
 
                 # GET /api/health
                 with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:

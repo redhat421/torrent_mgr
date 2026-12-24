@@ -375,7 +375,7 @@ button.action-btn:disabled {
     <span class="pill" id="pill-poll">Last poll: —</span>
   </div>
   <div class="header-right">
-    <button id="btn-pause" class="action-btn" onclick="togglePause()">Pause</button>
+    <button id="btn-pause" class="action-btn" title="Pause torrent management (adding / removing) only" onclick="togglePause()">Pause</button>
     <button class="action-btn" onclick="postAction('/api/control/cycle', {}, 'Triggered reconciliation cycle')">Run Cycle</button>
     <button class="action-btn" onclick="postAction('/api/control/refresh-ator', {}, 'Refreshed ATor swarm catalog')">Refresh ATor</button>
   </div>
@@ -1026,7 +1026,11 @@ async function refresh() {
       pill.textContent = 'Running'; pill.className = 'pill ok';
     }
     document.getElementById('pill-dry').style.display = s.dry_run ? '' : 'none';
-    document.getElementById('btn-pause').textContent = s.paused ? 'Resume' : 'Pause';
+    const pauseBtn = document.getElementById('btn-pause');
+    pauseBtn.textContent = s.paused ? 'Resume' : 'Pause';
+    pauseBtn.title = s.paused
+      ? 'Resume torrent management (adding / removing) only'
+      : 'Pause torrent management (adding / removing) only';
     document.getElementById('pill-poll').textContent = 'Poll: ' + fmtAgo(s.last_cycle_at) + ' (' + s.last_cycle_duration_ms + 'ms)';
     document.getElementById('pill-ator').textContent =
       'ATor: ' + (s.ator.local_matched || 0).toLocaleString() + '/' + (s.ator.total_rows || 0).toLocaleString() +

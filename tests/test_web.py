@@ -40,6 +40,10 @@ class TestStatusWebServer(unittest.TestCase):
                     self.assertIn('id="offline-splash"', html)
                     self.assertIn("dismissOfflineSplash", html)
                     self.assertIn("syncActionButtons", html)
+                    self.assertIn(
+                        'id="btn-pause" class="action-btn" title="Pause torrent management (adding / removing) only"',
+                        html,
+                    )
 
                 # GET /api/health
                 with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:

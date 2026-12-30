@@ -7,6 +7,7 @@ import os
 import shutil
 import threading
 import time
+import traceback
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 from .ator import TREND_BONUS, ATorCatalog, read_torrent_root_name
 from .config import Config
 from .deluge_client import DelugeConsoleClient, DelugeError
+from .formatting import summarize_error
 from .models import ATorTorrent, DelugeDaemonStatus, DelugeTorrent, ManagedTorrentRecord
 from .state import StateStore
 
@@ -102,8 +104,14 @@ class TorrentManager:
                 self.run_cycle()
             except Exception as exc:
                 log.exception("Unhandled error in reconciliation cycle: %s", exc)
-                self.state.last_error = str(exc)
-                self.state.add_event("error", "cycle_error", f"Unhandled cycle error: {exc}")
+                tb = traceback.format_exc().strip()
+                err_msg = (
+                    f"Unhandled cycle error: {exc}\n{tb}"
+                    if tb and tb != "NoneType: None"
+                    else f"Unhandled cycle error: {exc}"
+                )
+                self.state.last_error = err_msg
+                self.state.add_event("error", "cycle_error", err_msg)
                 try:
                     self.state.save()
                 except Exception:
@@ -257,13 +265,15 @@ class TorrentManager:
                 return summary
 
             except DelugeError as exc:
-                log.error("Deluge communication error: %s", exc)
-                self.state.last_error = str(exc)
+                err_text = str(exc)
+                err_summary = summarize_error(err_text)
+                log.error("Deluge communication error: %s", err_text)
+                self.state.last_error = err_text
                 self.state.last_cycle_at = ts
-                self.state.add_event("error", "deluge_error", str(exc))
-                summary["error"] = str(exc)
+                self.state.add_event("error", "deluge_error", err_text)
+                summary["error"] = err_text
                 with self._snapshot_lock:
-                    self._last_scaling_note = f"Deluge error: {exc}"
+                    self._last_scaling_note = f"Deluge error: {err_summary}"
                     self._last_cycle_duration_ms = (time.monotonic() - t0) * 1000.0
                     disk_info = dict(self._last_disk_info)
                 self._maybe_emit_status_log(
@@ -274,8 +284,8 @@ class TorrentManager:
                     dl_bps=0.0,
                     ul_bps=0.0,
                     disk_info=disk_info,
-                    note=f"Deluge error: {exc}",
-                    error=str(exc),
+                    note=f"Deluge error: {err_summary}",
+                    error=err_text,
                 )
                 self.state.save()
                 return summary

@@ -12,6 +12,7 @@ from pathlib import Path
 from .ator import ATorCatalog
 from .config import VALID_STRATEGIES, Config
 from .deluge_client import DelugeConsoleClient
+from .formatting import configure_logging as _configure_logging
 from .manager import TorrentManager
 from .state import StateStore
 from .web import create_server
@@ -69,11 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def configure_logging(level_name: str) -> None:
-    logging.basicConfig(
-        level=getattr(logging, level_name.upper(), logging.INFO),
-        format="%(asctime)s [%(levelname)-7s] %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    _configure_logging(level_name)
 
 
 def apply_cli_overrides(cfg: Config, args: argparse.Namespace) -> None:

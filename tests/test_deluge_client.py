@@ -196,8 +196,27 @@ class TestDelugeConsoleCommands(unittest.TestCase):
             args=[], returncode=0, stdout="Failed to connect to 127.0.0.1:58846", stderr=""
         )
         with patch("subprocess.run", return_value=fake_proc):
-            with self.assertRaises(DelugeError):
+            with self.assertRaises(DelugeError) as cm:
                 client.get_status()
+        self.assertIn(": Failed to connect", str(cm.exception))
+
+    def test_multiline_subprocess_error_places_traceback_on_new_line(self) -> None:
+        cfg = Config()
+        client = DelugeConsoleClient(cfg)
+        tb = (
+            "Traceback (most recent call last):\n"
+            '  File "/usr/bin/deluge-console", line 33, in <module>\n'
+            "    sys.exit(1)\n"
+            "KeyboardInterrupt\n"
+        )
+        fake_proc = subprocess.CompletedProcess(args=[], returncode=-2, stdout="", stderr=tb)
+        with patch("subprocess.run", return_value=fake_proc):
+            with self.assertRaises(DelugeError) as cm:
+                client.get_status()
+        self.assertIn(
+            "deluge-console exited -2 for ['status', '-r']:\nTraceback (most recent call last):\n",
+            str(cm.exception),
+        )
 
     def test_pause_and_resume_torrents_commands(self) -> None:
         cfg = Config()

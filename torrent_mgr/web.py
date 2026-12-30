@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .config import VALID_CONTENT_TYPES, VALID_SEED_LIMIT_MODES, VALID_STRATEGIES
+from .formatting import format_error_html, get_traceback_css, has_traceback
 from .manager import TorrentManager
 
 log = logging.getLogger(__name__)
@@ -86,6 +87,16 @@ class StatusRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/status":
                 snap = self.server.manager.get_snapshot()
+                snap["last_error_html"] = (
+                    format_error_html(snap["last_error"], level="error", collapsible=True)
+                    if snap.get("last_error")
+                    else None
+                )
+                for ev in snap.get("events", []):
+                    msg = ev.get("message", "")
+                    lvl = ev.get("level", "info")
+                    if lvl == "error" or "\n" in msg or has_traceback(msg):
+                        ev["message_html"] = format_error_html(msg, level=lvl, collapsible=True)
                 snap["meta"] = {
                     "strategies": list(VALID_STRATEGIES),
                     "seed_limit_modes": list(VALID_SEED_LIMIT_MODES),
@@ -96,7 +107,14 @@ class StatusRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
         except Exception as exc:
             log.exception("GET %s failed: %s", path, exc)
-            self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            err_str = str(exc)
+            self._send_json(
+                {
+                    "error": err_str,
+                    "error_html": format_error_html(err_str, level="error", collapsible=False),
+                },
+                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
@@ -155,17 +173,31 @@ class StatusRequestHandler(BaseHTTPRequestHandler):
 
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
         except (ValueError, KeyError) as exc:
-            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            err_str = str(exc)
+            self._send_json(
+                {
+                    "error": err_str,
+                    "error_html": format_error_html(err_str, level="error", collapsible=False),
+                },
+                status=HTTPStatus.BAD_REQUEST,
+            )
         except Exception as exc:
             log.exception("POST %s failed: %s", path, exc)
-            self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            err_str = str(exc)
+            self._send_json(
+                {
+                    "error": err_str,
+                    "error_html": format_error_html(err_str, level="error", collapsible=False),
+                },
+                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
 
 
 def create_server(host: str, port: int, manager: TorrentManager) -> StatusHTTPServer:
     return StatusHTTPServer((host, port), manager)
 
 
-DASHBOARD_HTML = r"""<!DOCTYPE html>
+_DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -293,6 +325,51 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .banner.show { display: flex; }
 .banner.err { background: rgba(242,95,110,.12); border: 1px solid rgba(242,95,110,.4); color: #ffb3bc; }
+#err-banner { flex-direction: column; align-items: stretch; gap: 8px; }
+.err-banner-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.err-banner-title { font-weight: 700; color: var(--red); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
+#err-text { min-width: 0; word-break: break-word; }
+#note-text { white-space: pre-wrap; word-break: break-word; }
+.err-details { width: 100%; }
+.err-summary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  cursor: pointer; list-style: none; user-select: none; font-size: 13px; line-height: 1.4;
+}
+.err-summary::-webkit-details-marker { display: none; }
+.err-caret {
+  display: inline-block; width: 0; height: 0; flex-shrink: 0;
+  border-left: 5px solid var(--muted);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transition: transform .15s;
+}
+.err-details[open] > .err-summary .err-caret { transform: rotate(90deg); }
+.err-hdr { font-weight: 600; color: #ffd0d6; white-space: pre-wrap; word-break: break-word; }
+.err-exc-badge {
+  display: inline-block; padding: 1px 7px; border-radius: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px; font-weight: 700;
+  background: rgba(242,95,110,.22); border: 1px solid rgba(242,95,110,.45);
+  color: #ff8c97; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.err-block-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; }
+.tb-code, .err-pre {
+  margin: 8px 0 0; padding: 10px 12px; border-radius: 7px;
+  background: var(--bg); border: 1px solid rgba(242,95,110,.3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.5; tab-size: 4;
+  white-space: pre; overflow-x: auto; overflow-y: auto;
+  max-height: 380px; color: var(--text);
+}
+.err-pre { white-space: pre-wrap; word-break: break-word; color: #ffd0d6; }
+.msg-pre { white-space: pre-wrap; word-break: break-word; }
+.err-prefix { font-weight: 600; color: #ff8c97; }
+.err-exc { color: var(--red); font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.err-code { color: var(--yellow); font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.err-path { color: var(--cyan); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+#tb-events td { vertical-align: top; }
+#tb-events td.ev-msg { white-space: normal; min-width: 340px; max-width: 980px; }
+/*__PYTB_CSS__*/
 .banner.info { background: rgba(108,140,255,.12); border: 1px solid rgba(108,140,255,.35); color: #c9d6ff; }
 .cards {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
@@ -383,8 +460,20 @@ td.reason { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-s
   position: fixed; bottom: 18px; right: 18px; background: var(--bg3); border: 1px solid var(--accent);
   color: var(--text); padding: 10px 14px; border-radius: 8px; display: none; z-index: 50;
   box-shadow: 0 8px 24px rgba(0,0,0,.45);
+  max-width: min(680px, calc(100vw - 36px));
+  max-height: 55vh;
+  overflow: auto;
 }
 .toast.show { display: block; }
+.toast.err { border-color: rgba(242,95,110,.65); background: #1e1520; }
+.toast-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.toast-body { min-width: 0; white-space: pre-wrap; word-break: break-word; }
+.toast-close {
+  background: transparent; border: none; color: var(--muted); padding: 0 4px;
+  font-size: 16px; line-height: 1; flex-shrink: 0;
+}
+.toast-close:hover { color: var(--text); background: transparent; }
+.toast .tb-code, .toast .err-pre { max-height: 240px; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
 .empty { text-align: center; padding: 28px; color: var(--muted); }
 body.offline button.action-btn,
@@ -422,7 +511,8 @@ button.action-btn:disabled {
 .offline-detail {
   margin: 10px 0 16px; padding: 8px 10px; border-radius: 6px;
   background: var(--bg3); border: 1px solid var(--border);
-  font-size: 12px; color: #ffb3bc; word-break: break-word;
+  font-size: 12px; color: #ffb3bc; white-space: pre-wrap; word-break: break-word;
+  max-height: 220px; overflow: auto;
 }
 .offline-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 </style>
@@ -463,7 +553,13 @@ button.action-btn:disabled {
       <button type="button" class="sm" onclick="showOfflineSplash()">Details</button>
     </span>
   </div>
-  <div class="banner err" id="err-banner"><span id="err-text"></span></div>
+  <div class="banner err" id="err-banner">
+    <div class="err-banner-bar">
+      <span class="err-banner-title">Last Error</span>
+      <button type="button" class="sm" onclick="copyLastError()">Copy</button>
+    </div>
+    <div id="err-text"></div>
+  </div>
   <div class="banner info" id="note-banner"><span id="note-text"></span><span id="uptime-text" class="mono"></span></div>
 
   <div class="cards">
@@ -594,13 +690,20 @@ button.action-btn:disabled {
   </div>
 </div>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast">
+  <div class="toast-row">
+    <div class="toast-body" id="toast-body"></div>
+    <button type="button" class="toast-close" aria-label="Dismiss notification" onclick="hideToast()">&times;</button>
+  </div>
+</div>
 
 <script>
 let lastSnap = null;
 let currentTab = 'active';
 let settingsInitialized = false;
 let lastAtorOptsSig = '';
+let lastRenderedErrorKey = null;
+let lastRenderedEventsSig = null;
 let backendDisconnected = false;
 let splashDismissed = false;
 let lastContactAt = null;
@@ -638,12 +741,42 @@ function fmtTime(ts) {
   if (!ts) return '—';
   return new Date(ts * 1000).toLocaleString();
 }
-function showToast(msg) {
+function hideToast() {
   const el = document.getElementById('toast');
-  el.textContent = msg;
+  el.classList.remove('show');
+  clearTimeout(window._toastTimer);
+}
+function showToast(msg, opts = {}) {
+  const el = document.getElementById('toast');
+  const body = document.getElementById('toast-body');
+  const isError = Boolean(opts.isError);
+  el.classList.toggle('err', isError);
+  if (opts.html) {
+    body.innerHTML = opts.html;
+  } else {
+    body.textContent = msg;
+  }
   el.classList.add('show');
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+  const multiline = String(msg || '').includes('\n') || Boolean(opts.html && String(opts.html).includes('tb-code'));
+  const duration = opts.durationMs || (isError ? (multiline ? 10000 : 6000) : 3200);
+  window._toastTimer = setTimeout(() => el.classList.remove('show'), duration);
+}
+async function copyLastError() {
+  const text = lastSnap?.last_error;
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('Copied error to clipboard');
+  } catch (_err) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    showToast('Copied error to clipboard');
+  }
 }
 function switchTab(tab) {
   currentTab = tab;
@@ -728,14 +861,18 @@ async function postAction(url, body, okMsg) {
       body: JSON.stringify(body || {})
     });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if (!r.ok) {
+      const err = new Error(d.error || ('HTTP ' + r.status));
+      err.errorHtml = d.error_html || '';
+      throw err;
+    }
     if (okMsg) showToast(typeof okMsg === 'function' ? okMsg(d) : okMsg);
     await refresh();
   } catch (e) {
     if (e instanceof TypeError) {
       setDisconnected(e.message);
     } else {
-      showToast('Error: ' + e.message);
+      showToast('Error: ' + e.message, { isError: true, html: e.errorHtml || '' });
     }
   }
 }
@@ -919,6 +1056,9 @@ function renderHistory() {
 
 function renderEvents(events) {
   document.getElementById('t-ev').textContent = events.length;
+  const sig = events.map(e => `${e.timestamp}|${e.level}|${e.action}|${e.message}`).join('\n');
+  if (sig === lastRenderedEventsSig) return;
+  lastRenderedEventsSig = sig;
   const tb = document.getElementById('tb-events');
   if (!events.length) {
     tb.innerHTML = '<tr><td colspan="4" class="empty">No events logged yet.</td></tr>';
@@ -929,7 +1069,7 @@ function renderEvents(events) {
     <td class="mono">${fmtTime(e.timestamp)}</td>
     <td><span class="badge ${lvlClass[e.level] || 'b-unknown'}">${esc(e.level)}</span></td>
     <td class="mono">${esc(e.action)}</td>
-    <td style="white-space:normal">${esc(e.message)}</td>
+    <td class="ev-msg">${e.message_html || esc(e.message)}</td>
   </tr>`).join('');
 }
 
@@ -1153,9 +1293,18 @@ async function refresh() {
 
     const errB = document.getElementById('err-banner');
     if (s.last_error) {
-      document.getElementById('err-text').textContent = 'Last error: ' + s.last_error;
+      const errKey = s.last_error + '\n' + (s.last_error_html || '');
+      if (errKey !== lastRenderedErrorKey) {
+        document.getElementById('err-text').innerHTML =
+          s.last_error_html || `<pre class="err-pre">${esc(s.last_error)}</pre>`;
+        lastRenderedErrorKey = errKey;
+      }
       errB.classList.add('show');
     } else {
+      if (lastRenderedErrorKey !== '') {
+        document.getElementById('err-text').innerHTML = '';
+        lastRenderedErrorKey = '';
+      }
       errB.classList.remove('show');
     }
     const noteB = document.getElementById('note-banner');
@@ -1243,3 +1392,5 @@ setInterval(refresh, 5000);
 </body>
 </html>
 """
+
+DASHBOARD_HTML = _DASHBOARD_HTML_TEMPLATE.replace("/*__PYTB_CSS__*/", get_traceback_css())

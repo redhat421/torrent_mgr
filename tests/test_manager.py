@@ -1117,6 +1117,30 @@ class TestTorrentManager(unittest.TestCase):
                 self.assertEqual(res["resumed_count"], 1)
                 self.assertEqual(deluge.torrents[b0].state, "Downloading")
 
+    def test_deluge_error_with_traceback_keeps_full_error_and_summarizes_scaling_note(self) -> None:
+        from torrent_mgr.deluge_client import DelugeError
+
+        tb_error = (
+            "deluge-console exited -2 for ['status', '-r']:\n"
+            "Traceback (most recent call last):\n"
+            '  File "/usr/bin/deluge-console", line 33, in <module>\n'
+            "    sys.exit(1)\n"
+            "KeyboardInterrupt"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            mgr, deluge, state, _ator, _dest = _setup_env(td)
+            with patch.object(deluge, "get_status", side_effect=DelugeError(tb_error)):
+                summary = mgr.run_cycle(now=1000.0)
+            self.assertEqual(summary["error"], tb_error)
+            self.assertEqual(state.last_error, tb_error)
+            self.assertEqual(state.events[-1].level, "error")
+            self.assertEqual(state.events[-1].message, tb_error)
+            snap = mgr.get_snapshot()
+            self.assertEqual(
+                snap["scaling_note"],
+                "Deluge error: deluge-console exited -2 for ['status', '-r']: KeyboardInterrupt",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

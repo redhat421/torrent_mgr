@@ -6,9 +6,11 @@ import json
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from unittest.mock import patch
 
+from torrent_mgr.deluge_client import DelugeError
 from torrent_mgr.web import create_server
 
 from tests.test_manager import _fake_disk_usage, _setup_env
@@ -56,6 +58,9 @@ class TestStatusWebServer(unittest.TestCase):
                     self.assertIn(">Deluge</button>", pause_group_html)
                     self.assertIn("toggleDelugePause", html)
                     self.assertIn('id="k-disk-split"', html)
+                    self.assertIn(".pytb", html)
+                    self.assertIn("copyLastError", html)
+                    self.assertIn("err-details", html)
 
                 # GET /api/health
                 with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
@@ -152,6 +157,35 @@ class TestStatusWebServer(unittest.TestCase):
                     d = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(d["removed"])
                     self.assertEqual(deluge.removed_calls[-1], (active_btih, False))
+
+                # Multiline traceback error formatting in /api/status and POST error responses
+                tb_err = (
+                    "deluge-console exited -2 for ['status', '-r']: Traceback (most recent call last):\n"
+                    '  File "/usr/bin/deluge-console", line 33, in <module>\n'
+                    "    sys.exit(1)\n"
+                    "KeyboardInterrupt"
+                )
+                with patch.object(deluge, "get_status", side_effect=DelugeError(tb_err)):
+                    mgr.run_cycle(now=2000.0)
+
+                with urllib.request.urlopen(f"{base}/api/status", timeout=5) as resp:
+                    status_err = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(status_err["last_error"], tb_err)
+                    self.assertIn('<pre class="tb-code pytb">', status_err["last_error_html"])
+                    self.assertIn("KeyboardInterrupt", status_err["last_error_html"])
+                    err_events = [e for e in status_err["events"] if e["level"] == "error"]
+                    self.assertTrue(err_events)
+                    self.assertEqual(err_events[0]["message"], tb_err)
+                    self.assertIn('<pre class="tb-code pytb">', err_events[0]["message_html"])
+
+                with patch.object(deluge, "get_torrents", side_effect=DelugeError(tb_err)):
+                    req = urllib.request.Request(f"{base}/api/control/pause-deluge", data=b"{}", method="POST")
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(cm.exception.code, 500)
+                    err_payload = json.loads(cm.exception.read().decode("utf-8"))
+                    self.assertEqual(err_payload["error"], tb_err)
+                    self.assertIn('<pre class="tb-code pytb">', err_payload["error_html"])
             finally:
                 server.shutdown()
                 server.server_close()

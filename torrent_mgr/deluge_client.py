@@ -99,15 +99,20 @@ class DelugeConsoleClient:
 
         if proc.returncode != 0:
             raise DelugeError(
-                f"deluge-console exited {proc.returncode} for {console_args}: {combined}"
+                _format_cmd_error(
+                    f"deluge-console exited {proc.returncode} for {console_args}",
+                    combined,
+                )
             )
 
         if check_output_errors:
             lowered = combined.lower()
             if "failed to connect to" in lowered or "unable to use default config directory" in lowered:
-                raise DelugeError(f"deluge-console connection/config error: {combined}")
+                raise DelugeError(
+                    _format_cmd_error("deluge-console connection/config error", combined)
+                )
             if "password does not match" in lowered or "badloginerror" in lowered:
-                raise DelugeError(f"deluge-console auth error: {combined}")
+                raise DelugeError(_format_cmd_error("deluge-console auth error", combined))
 
         return stdout
 
@@ -157,7 +162,7 @@ class DelugeConsoleClient:
         if "torrent added" in lowered:
             return "added"
         if "was not added" in lowered or "does not exist" in lowered or "is a directory" in lowered:
-            raise DelugeError(f"Failed to add torrent {tpath}: {out.strip()}")
+            raise DelugeError(_format_cmd_error(f"Failed to add torrent {tpath}", out))
         # Some deluge versions emit minimal output on success when exit code is 0
         log.info("add_torrent output for %s: %s", tpath.name, out.strip())
         return "added"
@@ -179,7 +184,7 @@ class DelugeConsoleClient:
 
         out = self._run(args)
         if "error removing torrent" in out.lower() or "error(s) occurred" in out.lower():
-            raise DelugeError(f"Failed to remove torrent {torrent_id}: {out.strip()}")
+            raise DelugeError(_format_cmd_error(f"Failed to remove torrent {torrent_id}", out))
 
     def _validate_btihs(self, btihs: Iterable[str]) -> list[str]:
         normalized: list[str] = []
@@ -476,6 +481,15 @@ def _parse_single_info_block(lines: list[str]) -> DelugeTorrent | None:
         download_location=download_location,
         label=label,
     )
+
+
+def _format_cmd_error(prefix: str, detail: str) -> str:
+    text = detail.strip()
+    if not text:
+        return prefix
+    if "\n" in text:
+        return f"{prefix}:\n{text}"
+    return f"{prefix}: {text}"
 
 
 def _safe_float(s: str, default: float = 0.0) -> float:

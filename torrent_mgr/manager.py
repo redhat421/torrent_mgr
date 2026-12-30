@@ -8,6 +8,7 @@ import shutil
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -303,6 +304,10 @@ class TorrentManager:
         self._last_status_log_at = now
         if error:
             mode = "ERROR"
+        elif self.state.deluge_paused and self.state.paused:
+            mode = "PAUSED(ALL)"
+        elif self.state.deluge_paused:
+            mode = "DELUGE-PAUSED"
         elif self.state.paused:
             mode = "PAUSED"
         elif self.config.dry_run:
@@ -321,10 +326,18 @@ class TorrentManager:
             completed_size = f"{completed_bytes / (1024**3):.1f} GiB"
 
         if disk_info.get("ok"):
-            disk_str = (
-                f"{disk_info.get('free_gb', 0.0):.1f} GiB free "
-                f"(budget {disk_info.get('available_budget_gb', 0.0):.1f} GiB)"
-            )
+            if disk_info.get("same_filesystem", True):
+                disk_str = (
+                    f"{disk_info.get('free_gb', 0.0):.1f} GiB free "
+                    f"(budget {disk_info.get('available_budget_gb', 0.0):.1f} GiB)"
+                )
+            else:
+                dl_d = disk_info.get("download") or {}
+                comp_d = disk_info.get("completed") or {}
+                disk_str = (
+                    f"dl {dl_d.get('free_gb', 0.0):.1f} GiB (budget {dl_d.get('available_budget_gb', 0.0):.1f}) / "
+                    f"completed {comp_d.get('free_gb', 0.0):.1f} GiB (budget {comp_d.get('available_budget_gb', 0.0):.1f})"
+                )
         else:
             disk_str = "disk=N/A"
 
@@ -376,10 +389,13 @@ class TorrentManager:
     ) -> list[str]:
         """Update managed records with latest Deluge info and detect completions/external removals."""
         completed_now: list[str] = []
-        dest_base_norm = str(Path(self.config.dest_base).resolve(strict=False))
+        adopt_roots = [
+            Path(self.config.effective_completed_root).resolve(strict=False),
+            Path(self.config.effective_download_root).resolve(strict=False),
+        ]
 
         with self.state.lock():
-            # Optionally adopt pre-existing ATor torrents already under dest_base
+            # Optionally adopt pre-existing ATor torrents already under download_root or completed_root
             if self.config.adopt_existing_in_dest_base:
                 for btih, dt in deluge_torrents.items():
                     if btih in self.state.torrents:
@@ -387,26 +403,25 @@ class TorrentManager:
                     ator_row = self.ator.by_btih.get(btih)
                     if not ator_row or not dt.download_location:
                         continue
-                    dl_loc_norm = str(Path(dt.download_location).resolve(strict=False))
-                    if dl_loc_norm == dest_base_norm or dl_loc_norm.startswith(dest_base_norm + "/"):
+                    dl_loc_path = Path(dt.download_location)
+                    if any(_is_path_under(dl_loc_path, root) for root in adopt_roots):
                         dl_path, move_path = self.torrent_paths(ator_row)
+                        is_seeding = dt.state == "Seeding" and dt.is_finished
                         rec = ManagedTorrentRecord(
                             btih=btih,
                             name=ator_row.name or dt.name,
                             group=ator_row.group,
                             source=ator_row.source,
                             torrent_path=ator_row.local_torrent_path or "",
-                            download_path=str(dl_path),
+                            download_path=str(dl_path) if is_seeding else dt.download_location,
                             move_completed_path=str(move_path),
                             data_size_gb=ator_row.data_size_gb or (dt.total_size_bytes / (1024**3)),
-                            status="seeding" if (dt.state == "Seeding" and dt.is_finished) else "downloading",
+                            status="seeding" if is_seeding else "downloading",
                             added_at=now - max(0, dt.active_time_seconds),
                             first_seen_at=now,
                             last_seen_at=now,
                             last_progress_at=now,
-                            completed_at=(now - dt.seeding_time_seconds)
-                            if (dt.state == "Seeding" and dt.is_finished)
-                            else None,
+                            completed_at=(now - dt.seeding_time_seconds) if is_seeding else None,
                             last_progress_pct=dt.progress,
                             last_done_bytes=dt.total_done_bytes,
                             last_size_bytes=dt.total_size_bytes,
@@ -512,6 +527,7 @@ class TorrentManager:
                         rec.stalled_since = now
                 elif dt.state in ("Paused", "Queued"):
                     # Don't penalize user-paused or Deluge-queued torrents
+                    rec.last_progress_at = now
                     rec.stalled_since = None
 
                 rec.last_progress_pct = max(rec.last_progress_pct, dt.progress)
@@ -523,6 +539,8 @@ class TorrentManager:
         self, deluge_torrents: dict[str, DelugeTorrent], now: float
     ) -> list[str]:
         """Remove completed torrents that reached ratio/time seeding limits (NEVER deleting data)."""
+        if self.state.deluge_paused:
+            return []
         removed: list[str] = []
         cfg = self.config
 
@@ -538,7 +556,8 @@ class TorrentManager:
                 if (
                     rec.download_path
                     and rec.move_completed_path
-                    and rec.download_path != rec.move_completed_path
+                    and Path(rec.download_path).resolve(strict=False)
+                    != Path(rec.move_completed_path).resolve(strict=False)
                     and dt.download_location
                     and Path(dt.download_location).resolve(strict=False)
                     == Path(rec.download_path).resolve(strict=False)
@@ -654,6 +673,8 @@ class TorrentManager:
         self, deluge_torrents: dict[str, DelugeTorrent], now: float
     ) -> list[str]:
         """Remove stalled or errored downloads and apply exponential retry cooldown."""
+        if self.state.deluge_paused:
+            return []
         removed: list[str] = []
         cfg = self.config
 
@@ -811,15 +832,24 @@ class TorrentManager:
             move_dir = (
                 Path(rec.move_completed_path)
                 if rec.move_completed_path
-                else (Path(self.config.dest_base) / ator_row.group / ator_row.source)
+                else (Path(self.config.effective_completed_root) / ator_row.group / ator_row.source)
             )
             root_name = self._cached_root_name(ator_row.local_torrent_path)
             if root_name and (move_dir / root_name).exists():
                 found[btih] = (ator_row, move_dir)
 
-        # Pass B: Discover completed dead/critical seeds on disk under dest_base (+ extra_completed_dirs)
+        # Pass B: Discover completed dead/critical seeds on disk under completed_root (+ extra_completed_dirs)
         # even if they were downloaded before torrent_mgr tracked them in state.json.
-        scan_roots = [self.config.dest_base, *self.config.extra_completed_dirs]
+        scan_roots: list[str] = []
+        seen_roots: set[Path] = set()
+        for root_str in [self.config.effective_completed_root, *self.config.extra_completed_dirs]:
+            if not root_str:
+                continue
+            resolved = Path(root_str).resolve(strict=False)
+            if resolved in seen_roots:
+                continue
+            seen_roots.add(resolved)
+            scan_roots.append(root_str)
         by_group_source: dict[tuple[str, str], list[ATorTorrent]] | None = None
         for root_str in scan_roots:
             if not root_str:
@@ -892,7 +922,7 @@ class TorrentManager:
         candidates = self._find_rescue_seed_candidates(deluge_torrents, now)
         self._last_rescue_eligible_count = len(candidates)
 
-        if self.state.paused or not candidates:
+        if self.state.paused or self.state.deluge_paused or not candidates:
             return [], []
 
         # Avoid disk I/O thrash if rescue seeds are already hash-checking
@@ -1027,53 +1057,161 @@ class TorrentManager:
 
         return resumed, preempted
 
-    def _compute_disk_info(self, deluge_torrents: dict[str, DelugeTorrent]) -> dict[str, Any]:
-        """Inspect free space on dest_base and subtract remaining bytes for active downloads."""
-        target = Path(self.config.dest_base)
-        probe = target
+    @staticmethod
+    def _existing_ancestor(path: Path) -> Path:
+        probe = path
         while not probe.exists() and probe != probe.parent:
             probe = probe.parent
+        return probe
 
+    @staticmethod
+    def _is_same_filesystem(path_a: Path, path_b: Path) -> bool:
+        if path_a.resolve(strict=False) == path_b.resolve(strict=False):
+            return True
         try:
-            usage = shutil.disk_usage(probe)
-            total_gb = usage.total / (1024**3)
-            used_gb = usage.used / (1024**3)
-            free_gb = usage.free / (1024**3)
-            disk_ok = True
-            disk_error = None
-        except OSError as exc:
-            total_gb = used_gb = free_gb = 0.0
-            disk_ok = False
-            disk_error = str(exc)
+            return os.stat(path_a).st_dev == os.stat(path_b).st_dev
+        except OSError:
+            return False
 
-        in_flight_bytes = 0.0
+    def _compute_disk_info(self, deluge_torrents: dict[str, DelugeTorrent]) -> dict[str, Any]:
+        """Inspect free space on download_root and completed_root, accounting for in-flight downloads."""
+        dl_target = Path(self.config.effective_download_root)
+        comp_target = Path(self.config.effective_completed_root)
+        dl_probe = self._existing_ancestor(dl_target)
+        comp_probe = self._existing_ancestor(comp_target)
+        same_fs = (not self.config.has_separate_download_root) or self._is_same_filesystem(
+            dl_probe, comp_probe
+        )
+
+        # On a shared filesystem, already-downloaded bytes are already on disk so only remaining bytes
+        # need to be reserved. When download_root and completed_root are on different filesystems, the
+        # download disk reserves remaining bytes while the completed disk reserves full in-flight sizes
+        # (including cross-filesystem Moving torrents that have not yet finished relocating).
+        dl_in_flight_bytes = 0.0
+        comp_in_flight_bytes = 0.0
+        comp_root_resolved = comp_target.resolve(strict=False)
+
         with self.state.lock():
             for btih, dt in deluge_torrents.items():
-                if dt.state not in ACTIVE_DOWNLOAD_STATES:
-                    continue
                 rec = self.state.torrents.get(btih)
                 if rec and rec.rescue_seeding:
                     continue
-                if dt.total_size_bytes > 0:
-                    in_flight_bytes += max(0, dt.total_size_bytes - dt.total_done_bytes)
-                elif rec and rec.data_size_gb > 0:
-                    rem_frac = max(0.0, 1.0 - (dt.progress / 100.0))
-                    in_flight_bytes += rec.data_size_gb * (1024**3) * rem_frac
 
-        in_flight_gb = in_flight_bytes / (1024**3)
-        avail_budget_gb = max(0.0, free_gb - in_flight_gb - self.config.min_free_disk_gb) if disk_ok else 0.0
+                if dt.state in ACTIVE_DOWNLOAD_STATES:
+                    if dt.total_size_bytes > 0:
+                        rem_bytes = float(max(0, dt.total_size_bytes - dt.total_done_bytes))
+                        full_bytes = float(dt.total_size_bytes)
+                    elif rec and rec.data_size_gb > 0:
+                        full_bytes = rec.data_size_gb * (1024**3)
+                        rem_frac = max(0.0, 1.0 - (dt.progress / 100.0))
+                        rem_bytes = full_bytes * rem_frac
+                    else:
+                        rem_bytes = 0.0
+                        full_bytes = 0.0
+
+                    dl_in_flight_bytes += rem_bytes
+                    comp_in_flight_bytes += rem_bytes if same_fs else full_bytes
+                elif not same_fs and dt.state == "Moving" and rec is not None:
+                    already_at_completed = bool(
+                        dt.download_location
+                        and _is_path_under(Path(dt.download_location), comp_root_resolved)
+                    )
+                    if not already_at_completed:
+                        if dt.total_size_bytes > 0:
+                            comp_in_flight_bytes += float(dt.total_size_bytes)
+                        elif rec.data_size_gb > 0:
+                            comp_in_flight_bytes += rec.data_size_gb * (1024**3)
+
+        dl_in_flight_gb = dl_in_flight_bytes / (1024**3)
+        comp_in_flight_gb = comp_in_flight_bytes / (1024**3)
+        reserve_gb = self.config.min_free_disk_gb
+
+        def _probe_disk(root: Path, probe: Path, in_flight_gb: float) -> dict[str, Any]:
+            try:
+                usage = shutil.disk_usage(probe)
+                total_gb = usage.total / (1024**3)
+                used_gb = usage.used / (1024**3)
+                free_gb = usage.free / (1024**3)
+                ok = True
+                err = None
+            except OSError as exc:
+                total_gb = used_gb = free_gb = 0.0
+                ok = False
+                err = str(exc)
+            budget_gb = max(0.0, free_gb - in_flight_gb - reserve_gb) if ok else 0.0
+            return {
+                "root": str(root),
+                "checked_path": str(probe),
+                "ok": ok,
+                "error": err,
+                "total_gb": round(total_gb, 2),
+                "used_gb": round(used_gb, 2),
+                "free_gb": round(free_gb, 2),
+                "in_flight_gb": round(in_flight_gb, 2),
+                "min_free_disk_gb": round(reserve_gb, 2),
+                "available_budget_gb": round(budget_gb, 2),
+            }
+
+        if same_fs:
+            comp_info = _probe_disk(comp_target, comp_probe, comp_in_flight_gb)
+            dl_info = {
+                **comp_info,
+                "root": str(dl_target),
+                "checked_path": str(dl_probe),
+            }
+            limiting = "shared"
+            primary = comp_info
+            overall_ok = comp_info["ok"]
+            overall_err = comp_info["error"]
+            avail_budget_gb = comp_info["available_budget_gb"]
+        else:
+            dl_info = _probe_disk(dl_target, dl_probe, dl_in_flight_gb)
+            comp_info = _probe_disk(comp_target, comp_probe, comp_in_flight_gb)
+            overall_ok = dl_info["ok"] and comp_info["ok"]
+            errors: list[str] = []
+            if not dl_info["ok"]:
+                errors.append(f"download ({dl_probe}): {dl_info['error']}")
+            if not comp_info["ok"]:
+                errors.append(f"completed ({comp_probe}): {comp_info['error']}")
+            overall_err = "; ".join(errors) if errors else None
+
+            if not dl_info["ok"] and comp_info["ok"]:
+                limiting = "download"
+                primary = dl_info
+            elif dl_info["ok"] and not comp_info["ok"]:
+                limiting = "completed"
+                primary = comp_info
+            elif dl_info["available_budget_gb"] <= comp_info["available_budget_gb"]:
+                limiting = "download"
+                primary = dl_info
+            else:
+                limiting = "completed"
+                primary = comp_info
+            avail_budget_gb = (
+                min(dl_info["available_budget_gb"], comp_info["available_budget_gb"])
+                if overall_ok
+                else 0.0
+            )
 
         return {
-            "checked_path": str(probe),
-            "dest_base": str(target),
-            "ok": disk_ok,
-            "error": disk_error,
-            "total_gb": round(total_gb, 2),
-            "used_gb": round(used_gb, 2),
-            "free_gb": round(free_gb, 2),
-            "in_flight_remaining_gb": round(in_flight_gb, 2),
-            "min_free_disk_gb": round(self.config.min_free_disk_gb, 2),
+            "checked_path": primary["checked_path"],
+            "dest_base": str(comp_target),
+            "download_root": str(dl_target),
+            "completed_root": str(comp_target),
+            "separate_download_root": self.config.has_separate_download_root,
+            "same_filesystem": same_fs,
+            "limiting_disk": limiting,
+            "ok": overall_ok,
+            "error": overall_err,
+            "total_gb": primary["total_gb"],
+            "used_gb": primary["used_gb"],
+            "free_gb": primary["free_gb"],
+            "in_flight_remaining_gb": round(dl_in_flight_gb, 2),
+            "in_flight_completed_gb": round(comp_in_flight_gb, 2),
+            "min_free_disk_gb": round(reserve_gb, 2),
             "available_budget_gb": round(avail_budget_gb, 2),
+            "download": dl_info,
+            "completed": comp_info,
         }
 
     def _handle_dynamic_adds(
@@ -1084,13 +1222,22 @@ class TorrentManager:
     ) -> tuple[list[str], list[str], str]:
         """Decide how many torrents to add based on dynamic concurrency + speed, then add them."""
         cfg = self.config
+        if self.state.deluge_paused and self.state.paused:
+            return [], [], "Paused by user (Deluge & manager paused)"
+        if self.state.deluge_paused:
+            return [], [], "Deluge paused by user"
         if self.state.paused:
             return [], [], "Paused by user"
 
         if not disk_info.get("ok"):
             return [], [], f"Disk check failed: {disk_info.get('error')}"
 
+        same_fs = bool(disk_info.get("same_filesystem", True))
+        dl_disk = disk_info.get("download") or {}
+        comp_disk = disk_info.get("completed") or {}
         budget_gb = float(disk_info.get("available_budget_gb", 0.0))
+        dl_budget_gb = float(dl_disk.get("available_budget_gb", budget_gb))
+        comp_budget_gb = float(comp_disk.get("available_budget_gb", budget_gb))
 
         managed_active_dl = 0
         managed_queued = 0
@@ -1149,21 +1296,37 @@ class TorrentManager:
             return [], [], note
 
         if budget_gb <= 0:
+            if same_fs:
+                return (
+                    [],
+                    [],
+                    f"Disk budget exhausted (free {disk_info['free_gb']:.1f} GB, in-flight {disk_info['in_flight_remaining_gb']:.1f} GB, reserve {cfg.min_free_disk_gb:.1f} GB)",
+                )
             return (
                 [],
                 [],
-                f"Disk budget exhausted (free {disk_info['free_gb']:.1f} GB, in-flight {disk_info['in_flight_remaining_gb']:.1f} GB, reserve {cfg.min_free_disk_gb:.1f} GB)",
+                f"Disk budget exhausted [{disk_info.get('limiting_disk', 'disk')}] "
+                f"(dl free {dl_disk.get('free_gb', 0.0):.1f} GB / in-flight {dl_disk.get('in_flight_gb', 0.0):.1f} GB, "
+                f"completed free {comp_disk.get('free_gb', 0.0):.1f} GB / in-flight {comp_disk.get('in_flight_gb', 0.0):.1f} GB, "
+                f"reserve {cfg.min_free_disk_gb:.1f} GB)",
             )
 
         excluded = self._excluded_btihs(deluge_torrents, now)
         partial_stalled = self._eligible_partial_stalled(deluge_torrents, now)
         candidates = self.ator.get_candidates(
             excluded_btihs=excluded,
-            max_size_gb=budget_gb,
+            max_size_gb=budget_gb if same_fs else dl_budget_gb,
+            max_total_size_gb=None if same_fs else comp_budget_gb,
             partial_stalled=partial_stalled,
         )
         if not candidates:
-            return [], [], f"No eligible ATor candidates fit remaining budget ({budget_gb:.1f} GB)"
+            if same_fs:
+                return [], [], f"No eligible ATor candidates fit remaining budget ({budget_gb:.1f} GB)"
+            return (
+                [],
+                [],
+                f"No eligible ATor candidates fit remaining budget (dl {dl_budget_gb:.1f} GB, completed {comp_budget_gb:.1f} GB)",
+            )
 
         added: list[str] = []
         skipped_disk: list[str] = []
@@ -1172,9 +1335,13 @@ class TorrentManager:
             if len(added) >= desired_adds:
                 break
             done_gb = partial_stalled[cand.btih][1] if cand.btih in partial_stalled else 0.0
-            needed_gb = max(0.0, cand.data_size_gb - done_gb)
-            if needed_gb > budget_gb:
-                continue
+            needed_dl_gb = max(0.0, cand.data_size_gb - done_gb)
+            if same_fs:
+                if needed_dl_gb > budget_gb:
+                    continue
+            else:
+                if needed_dl_gb > dl_budget_gb or cand.data_size_gb > comp_budget_gb:
+                    continue
 
             dl_path, move_path = self.torrent_paths(cand)
 
@@ -1213,7 +1380,12 @@ class TorrentManager:
             ok = self._add_candidate(cand, dl_path, move_path, now)
             if ok:
                 added.append(cand.btih)
-                budget_gb = max(0.0, budget_gb - needed_gb)
+                if same_fs:
+                    budget_gb = max(0.0, budget_gb - needed_dl_gb)
+                else:
+                    dl_budget_gb = max(0.0, dl_budget_gb - needed_dl_gb)
+                    comp_budget_gb = max(0.0, comp_budget_gb - cand.data_size_gb)
+                    budget_gb = min(dl_budget_gb, comp_budget_gb)
 
         return added, skipped_disk, note
 
@@ -1237,7 +1409,15 @@ class TorrentManager:
         with self.state.lock():
             existing = self.state.torrents.get(cand.btih)
             retry_count = existing.retry_count if existing else 0
-            resuming_partial = bool(existing and _record_has_partial_data(existing))
+            resuming_partial = bool(
+                existing
+                and _record_has_partial_data(existing)
+                and (
+                    not existing.download_path
+                    or Path(existing.download_path).resolve(strict=False)
+                    == dl_path.resolve(strict=False)
+                )
+            )
             rec = ManagedTorrentRecord(
                 btih=cand.btih,
                 name=cand.name,
@@ -1288,9 +1468,20 @@ class TorrentManager:
         return True
 
     def torrent_paths(self, cand: ATorTorrent) -> tuple[Path, Path]:
-        """Compute (-p download_path, -m move_completed_path) matching the required disk layout."""
-        move_path = Path(self.config.dest_base) / cand.group / cand.source
-        dl_path = move_path / "dl"
+        """Compute (-p download_path, -m move_completed_path) for the configured roots.
+
+        When download_root and completed_root are distinct, downloads go directly to
+        `<download_root>/<group>/<source>`. When they resolve to the same root, a
+        trailing `/dl` subdirectory is appended so active downloads stay isolated from
+        completed data.
+        """
+        completed_root = Path(self.config.effective_completed_root)
+        download_root = Path(self.config.effective_download_root)
+        move_path = completed_root / cand.group / cand.source
+        if self.config.has_separate_download_root:
+            dl_path = download_root / cand.group / cand.source
+        else:
+            dl_path = move_path / "dl"
         return dl_path, move_path
 
     def _excluded_btihs(
@@ -1321,6 +1512,14 @@ class TorrentManager:
                     continue
                 if not _record_has_partial_data(rec):
                     continue
+                ator_row = self.ator.by_btih.get(btih)
+                if ator_row and rec.download_path:
+                    cur_dl_path, _ = self.torrent_paths(ator_row)
+                    if (
+                        Path(rec.download_path).resolve(strict=False)
+                        != cur_dl_path.resolve(strict=False)
+                    ):
+                        continue
                 done_gb = rec.last_done_bytes / (1024**3)
                 if done_gb <= 0.0 and rec.last_progress_pct > 0.0 and rec.data_size_gb > 0.0:
                     done_gb = rec.data_size_gb * (rec.last_progress_pct / 100.0)
@@ -1341,6 +1540,148 @@ class TorrentManager:
             self.state.add_event("info", "control", "Auto-adding resumed via control API")
             self.state.save()
         self.trigger_cycle()
+
+    def pause_deluge(self) -> dict[str, Any]:
+        """Pause all active torrents in Deluge and suspend auto-adding until resumed."""
+        with self._cycle_lock:
+            torrents = self.deluge.get_torrents()
+            to_pause = [btih for btih, dt in torrents.items() if dt.state != "Paused"]
+            paused_ids = self.deluge.pause_torrents(to_pause)
+            paused_set = set(paused_ids)
+
+            with self.state.lock():
+                if self.state.deluge_paused:
+                    existing = [
+                        b for b in self.state.deluge_paused_btihs if b in torrents
+                    ]
+                    tracked = list(dict.fromkeys([*existing, *paused_ids]))
+                else:
+                    tracked = list(paused_ids)
+                self.state.deluge_paused = True
+                self.state.deluge_paused_btihs = tracked
+                prefix = "[DRY RUN] " if self.config.dry_run else ""
+                self.state.add_event(
+                    "info",
+                    "control",
+                    f"{prefix}Paused Deluge ({len(paused_ids)} torrent(s) paused; auto-adding suspended)",
+                    details={
+                        "paused_count": len(paused_ids),
+                        "total_torrents": len(torrents),
+                    },
+                )
+                self.state.save()
+
+            with self._snapshot_lock:
+                if not self.config.dry_run:
+                    updated: dict[str, DelugeTorrent] = {}
+                    state_counts: dict[str, int] = {}
+                    for btih, dt in torrents.items():
+                        if btih in paused_set:
+                            dt_copy = replace(
+                                dt,
+                                state="Paused",
+                                download_rate_bps=0.0,
+                                upload_rate_bps=0.0,
+                            )
+                        else:
+                            dt_copy = replace(dt)
+                        updated[btih] = dt_copy
+                        state_counts[dt_copy.state] = state_counts.get(dt_copy.state, 0) + 1
+                    self._last_deluge_torrents = updated
+                    self._last_daemon_status = DelugeDaemonStatus(
+                        upload_rate_bps=0.0,
+                        download_rate_bps=0.0,
+                        dht_nodes=self._last_daemon_status.dht_nodes,
+                        total_torrents=len(updated),
+                        state_counts=state_counts,
+                    )
+                self._last_scaling_note = (
+                    "Paused by user (Deluge & manager paused)"
+                    if self.state.paused
+                    else "Deluge paused by user"
+                )
+
+        self.trigger_cycle()
+        return {
+            "deluge_paused": True,
+            "paused_count": len(paused_ids),
+            "total_torrents": len(torrents),
+        }
+
+    def resume_deluge(self, now: float | None = None) -> dict[str, Any]:
+        """Resume torrents paused in Deluge and re-enable automatic management."""
+        with self._cycle_lock:
+            torrents = self.deluge.get_torrents()
+            with self.state.lock():
+                tracked = list(self.state.deluge_paused_btihs)
+
+            if tracked:
+                to_resume = [
+                    btih
+                    for btih in tracked
+                    if btih in torrents and torrents[btih].state == "Paused"
+                ]
+            else:
+                to_resume = [
+                    btih for btih, dt in torrents.items() if dt.state == "Paused"
+                ]
+
+            resumed_ids = self.deluge.resume_torrents(to_resume)
+            resumed_set = set(resumed_ids)
+            ts = time.time() if now is None else now
+
+            with self.state.lock():
+                self.state.deluge_paused = False
+                self.state.deluge_paused_btihs = []
+                # Give resumed torrents a full scale-up cooldown to reconnect before scaling up
+                self.state.last_add_at = ts
+                for btih, rec in self.state.torrents.items():
+                    if btih in resumed_set or rec.status == "downloading":
+                        rec.last_progress_at = ts
+                        rec.stalled_since = None
+                prefix = "[DRY RUN] " if self.config.dry_run else ""
+                self.state.add_event(
+                    "info",
+                    "control",
+                    f"{prefix}Resumed Deluge ({len(resumed_ids)} torrent(s) resumed)",
+                    details={
+                        "resumed_count": len(resumed_ids),
+                        "total_torrents": len(torrents),
+                    },
+                )
+                self.state.save()
+
+            self._recent_dl_rates.clear()
+            with self._snapshot_lock:
+                if not self.config.dry_run:
+                    updated: dict[str, DelugeTorrent] = {}
+                    state_counts: dict[str, int] = {}
+                    for btih, dt in torrents.items():
+                        if btih in resumed_set:
+                            next_state = "Seeding" if dt.is_finished else "Downloading"
+                            dt_copy = replace(dt, state=next_state)
+                        else:
+                            dt_copy = replace(dt)
+                        updated[btih] = dt_copy
+                        state_counts[dt_copy.state] = state_counts.get(dt_copy.state, 0) + 1
+                    self._last_deluge_torrents = updated
+                    self._last_daemon_status = DelugeDaemonStatus(
+                        upload_rate_bps=self._last_daemon_status.upload_rate_bps,
+                        download_rate_bps=self._last_daemon_status.download_rate_bps,
+                        dht_nodes=self._last_daemon_status.dht_nodes,
+                        total_torrents=len(updated),
+                        state_counts=state_counts,
+                    )
+                self._last_scaling_note = (
+                    "Paused by user" if self.state.paused else "Deluge resumed by user"
+                )
+
+        self.trigger_cycle()
+        return {
+            "deluge_paused": False,
+            "resumed_count": len(resumed_ids),
+            "total_torrents": len(torrents),
+        }
 
     def force_refresh_ator(self) -> dict[str, Any]:
         with self._cycle_lock:
@@ -1409,6 +1750,10 @@ class TorrentManager:
                         rec.removal_reason = "manual_remove (with data)"
                     else:
                         rec.removal_reason = "manual_remove (data kept)"
+                if btih in self.state.deluge_paused_btihs:
+                    self.state.deluge_paused_btihs = [
+                        b for b in self.state.deluge_paused_btihs if b != btih
+                    ]
                 self.state.add_event(
                     "info",
                     "control",
@@ -1494,6 +1839,7 @@ class TorrentManager:
 
         with self.state.lock():
             paused = self.state.paused
+            deluge_paused = self.state.deluge_paused
             last_cycle_at = self.state.last_cycle_at
             last_error = self.state.last_error
             stats = dict(self.state.stats)
@@ -1626,10 +1972,24 @@ class TorrentManager:
 
         excluded = self._excluded_btihs(deluge_torrents, now)
         partial_stalled = self._eligible_partial_stalled(deluge_torrents, now)
-        budget_gb = disk_info.get("available_budget_gb") if disk_info.get("ok") else None
+        if disk_info.get("ok"):
+            if disk_info.get("same_filesystem", True):
+                max_dl_gb = disk_info.get("available_budget_gb")
+                max_comp_gb = None
+            else:
+                max_dl_gb = (disk_info.get("download") or {}).get(
+                    "available_budget_gb", disk_info.get("available_budget_gb")
+                )
+                max_comp_gb = (disk_info.get("completed") or {}).get(
+                    "available_budget_gb", disk_info.get("available_budget_gb")
+                )
+        else:
+            max_dl_gb = None
+            max_comp_gb = None
         all_candidates = self.ator.get_candidates(
             excluded_btihs=excluded,
-            max_size_gb=budget_gb,
+            max_size_gb=max_dl_gb,
+            max_total_size_gb=max_comp_gb,
             partial_stalled=partial_stalled,
         )
         next_candidates = []
@@ -1668,6 +2028,7 @@ class TorrentManager:
             "now": now,
             "uptime_seconds": int(now - self._started_at),
             "paused": paused,
+            "deluge_paused": deluge_paused,
             "dry_run": self.config.dry_run,
             "cycle_running": cycle_running,
             "last_cycle_at": last_cycle_at,
@@ -1711,6 +2072,13 @@ class TorrentManager:
             "events": events,
             "metrics_history": metrics,
         }
+
+
+def _is_path_under(path: Path, root: Path) -> bool:
+    """Return True if `path` equals or is located inside `root`."""
+    p = path.resolve(strict=False)
+    r = root.resolve(strict=False)
+    return p == r or r in p.parents
 
 
 def _seed_keep_priority(danger: str, live_seeders: int) -> int:

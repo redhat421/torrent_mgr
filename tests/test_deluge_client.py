@@ -199,6 +199,51 @@ class TestDelugeConsoleCommands(unittest.TestCase):
             with self.assertRaises(DelugeError):
                 client.get_status()
 
+    def test_pause_and_resume_torrents_commands(self) -> None:
+        cfg = Config()
+        client = DelugeConsoleClient(cfg)
+        b1 = "a" * 40
+        b2 = "b" * 40
+        b3 = "c" * 40
+
+        with self.assertRaises(ValueError):
+            client.pause_torrents(["not-a-hash"])
+        with self.assertRaises(ValueError):
+            client.resume_torrents(["*"])
+
+        fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        with patch("subprocess.run", return_value=fake_proc) as mock_run:
+            self.assertEqual(client.pause_torrents([]), [])
+            self.assertEqual(client.resume_torrents([]), [])
+            mock_run.assert_not_called()
+
+        with patch("subprocess.run", return_value=fake_proc) as mock_run:
+            res = client.pause_torrents([b1.upper(), b2, b1])
+            self.assertEqual(res, [b1, b2])
+            self.assertEqual(
+                mock_run.call_args[0][0],
+                ["deluge-console", "--", "pause", b1, b2],
+            )
+
+        with patch("subprocess.run", return_value=fake_proc) as mock_run:
+            res = client.resume_torrents([b1, b2, b3], chunk_size=2)
+            self.assertEqual(res, [b1, b2, b3])
+            self.assertEqual(mock_run.call_count, 2)
+            self.assertEqual(
+                mock_run.call_args_list[0][0][0],
+                ["deluge-console", "--", "resume", b1, b2],
+            )
+            self.assertEqual(
+                mock_run.call_args_list[1][0][0],
+                ["deluge-console", "--", "resume", b3],
+            )
+
+        dry_client = DelugeConsoleClient(Config(dry_run=True))
+        with patch("subprocess.run", return_value=fake_proc) as mock_run:
+            self.assertEqual(dry_client.pause_torrents([b1]), [b1])
+            self.assertEqual(dry_client.resume_torrents([b1]), [b1])
+            mock_run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

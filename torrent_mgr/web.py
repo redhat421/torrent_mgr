@@ -76,6 +76,7 @@ class StatusRequestHandler(BaseHTTPRequestHandler):
                     {
                         "ok": snap["last_error"] is None,
                         "paused": snap["paused"],
+                        "deluge_paused": snap["deluge_paused"],
                         "dry_run": snap["dry_run"],
                         "last_cycle_at": snap["last_cycle_at"],
                         "last_error": snap["last_error"],
@@ -109,6 +110,14 @@ class StatusRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/control/resume":
                 mgr.resume()
                 self._send_json({"ok": True, "paused": False})
+                return
+            if path == "/api/control/pause-deluge":
+                res = mgr.pause_deluge()
+                self._send_json({"ok": True, **res})
+                return
+            if path == "/api/control/resume-deluge":
+                res = mgr.resume_deluge()
+                self._send_json({"ok": True, **res})
                 return
             if path == "/api/control/cycle":
                 mgr.trigger_cycle()
@@ -376,6 +385,7 @@ button.action-btn:disabled {
   </div>
   <div class="header-right">
     <button id="btn-pause" class="action-btn" title="Pause torrent management (adding / removing) only" onclick="togglePause()">Pause</button>
+    <button id="btn-pause-deluge" class="action-btn" title="Pause all torrents in Deluge (and suspend auto-adding until resumed)" onclick="toggleDelugePause()">Pause Deluge</button>
     <button class="action-btn" onclick="postAction('/api/control/cycle', {}, 'Triggered reconciliation cycle')">Run Cycle</button>
     <button class="action-btn" onclick="postAction('/api/control/refresh-ator', {}, 'Refreshed ATor swarm catalog')">Refresh ATor</button>
   </div>
@@ -410,6 +420,7 @@ button.action-btn:disabled {
       <div class="val"><span id="k-budget">—</span> <span style="font-size:14px;color:var(--muted)">avail</span></div>
       <div class="bar"><i id="b-disk" style="width:0%"></i></div>
       <div class="sub">Free: <span id="k-free">—</span> · In-flight: <span id="k-inflight">—</span> · Reserve: <span id="k-reserve">—</span></div>
+      <div class="sub" id="k-disk-split" style="display:none"></div>
     </div>
     <div class="card">
       <div class="label">Lifetime &amp; ATor Pool</div>
@@ -530,6 +541,7 @@ let backendDisconnected = false;
 let splashDismissed = false;
 let lastContactAt = null;
 let refreshInFlight = false;
+let delugeActionInFlight = false;
 
 function esc(s) {
   return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -578,7 +590,7 @@ function switchTab(tab) {
 function syncActionButtons() {
   document.body.classList.toggle('offline', backendDisconnected);
   document.querySelectorAll('button.action-btn').forEach(btn => {
-    btn.disabled = backendDisconnected;
+    btn.disabled = backendDisconnected || (delugeActionInFlight && btn.id === 'btn-pause-deluge');
   });
 }
 
@@ -653,7 +665,7 @@ async function postAction(url, body, okMsg) {
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
-    if (okMsg) showToast(okMsg);
+    if (okMsg) showToast(typeof okMsg === 'function' ? okMsg(d) : okMsg);
     await refresh();
   } catch (e) {
     if (e instanceof TypeError) {
@@ -668,6 +680,30 @@ function togglePause() {
   if (!lastSnap) return;
   if (lastSnap.paused) postAction('/api/control/resume', {}, 'Auto-adding resumed');
   else postAction('/api/control/pause', {}, 'Auto-adding paused');
+}
+
+async function toggleDelugePause() {
+  if (!lastSnap || backendDisconnected || delugeActionInFlight) return;
+  delugeActionInFlight = true;
+  syncActionButtons();
+  try {
+    if (lastSnap.deluge_paused) {
+      await postAction(
+        '/api/control/resume-deluge',
+        {},
+        d => `Resumed Deluge (${d.resumed_count ?? 0} torrent${d.resumed_count === 1 ? '' : 's'} resumed)`
+      );
+    } else {
+      await postAction(
+        '/api/control/pause-deluge',
+        {},
+        d => `Paused Deluge (${d.paused_count ?? 0} torrent${d.paused_count === 1 ? '' : 's'} paused)`
+      );
+    }
+  } finally {
+    delugeActionInFlight = false;
+    syncActionButtons();
+  }
 }
 
 function removeTorrentBtn(btn) {
@@ -1020,6 +1056,10 @@ async function refresh() {
     const pill = document.getElementById('pill-status');
     if (s.last_error) {
       pill.textContent = 'Error'; pill.className = 'pill err';
+    } else if (s.paused && s.deluge_paused) {
+      pill.textContent = 'All Paused'; pill.className = 'pill warn';
+    } else if (s.deluge_paused) {
+      pill.textContent = 'Deluge Paused'; pill.className = 'pill warn';
     } else if (s.paused) {
       pill.textContent = 'Paused'; pill.className = 'pill warn';
     } else {
@@ -1031,6 +1071,12 @@ async function refresh() {
     pauseBtn.title = s.paused
       ? 'Resume torrent management (adding / removing) only'
       : 'Pause torrent management (adding / removing) only';
+    const delugePauseBtn = document.getElementById('btn-pause-deluge');
+    delugePauseBtn.textContent = s.deluge_paused ? 'Resume Deluge' : 'Pause Deluge';
+    delugePauseBtn.title = s.deluge_paused
+      ? 'Resume torrents paused in Deluge'
+      : 'Pause all torrents in Deluge (and suspend auto-adding until resumed)';
+    delugePauseBtn.classList.toggle('primary', Boolean(s.deluge_paused));
     document.getElementById('pill-poll').textContent = 'Poll: ' + fmtAgo(s.last_cycle_at) + ' (' + s.last_cycle_duration_ms + 'ms)';
     document.getElementById('pill-ator').textContent =
       'ATor: ' + (s.ator.local_matched || 0).toLocaleString() + '/' + (s.ator.total_rows || 0).toLocaleString() +
@@ -1065,13 +1111,34 @@ async function refresh() {
     document.getElementById('b-conc').style.width = concPct + '%';
 
     const d = s.disk || {};
-    document.getElementById('k-disk-path').textContent = d.checked_path || '—';
-    document.getElementById('k-budget').textContent = d.ok ? (d.available_budget_gb >= 1024 ? (d.available_budget_gb/1024).toFixed(2) + ' TiB' : d.available_budget_gb.toFixed(1) + ' GiB') : 'N/A';
-    document.getElementById('k-free').textContent = d.ok ? d.free_gb.toFixed(1) + ' GiB' : '—';
-    document.getElementById('k-inflight').textContent = d.ok ? d.in_flight_remaining_gb.toFixed(1) + ' GiB' : '—';
+    const fmtGib = g => {
+      const v = Number(g) || 0;
+      return v >= 1024 ? (v / 1024).toFixed(2) + ' TiB' : v.toFixed(1) + ' GiB';
+    };
+    const isSplitFs = d.same_filesystem === false && d.download && d.completed;
+    document.getElementById('k-disk-path').textContent = isSplitFs
+      ? (d.limiting_disk ? d.limiting_disk + ': ' : '') + (d.checked_path || '—')
+      : (d.checked_path || '—');
+    document.getElementById('k-budget').textContent = d.ok ? fmtGib(d.available_budget_gb) : 'N/A';
+    document.getElementById('k-free').textContent = d.ok ? fmtGib(d.free_gb) : '—';
+    const primaryInFlight = isSplitFs && d[d.limiting_disk] ? d[d.limiting_disk].in_flight_gb : d.in_flight_remaining_gb;
+    document.getElementById('k-inflight').textContent = d.ok ? (Number(primaryInFlight) || 0).toFixed(1) + ' GiB' : '—';
     document.getElementById('k-reserve').textContent = (d.min_free_disk_gb || 0).toFixed(0) + ' GiB';
+    const splitEl = document.getElementById('k-disk-split');
+    if (isSplitFs && d.ok) {
+      splitEl.style.display = '';
+      splitEl.textContent =
+        'DL: ' + fmtGib(d.download.available_budget_gb) + ' avail (' + fmtGib(d.download.free_gb) + ' free, ' +
+        d.download.in_flight_gb.toFixed(1) + ' GiB rem) · Done: ' +
+        fmtGib(d.completed.available_budget_gb) + ' avail (' + fmtGib(d.completed.free_gb) + ' free, ' +
+        d.completed.in_flight_gb.toFixed(1) + ' GiB full)';
+    } else {
+      splitEl.style.display = 'none';
+      splitEl.textContent = '';
+    }
     const dBar = document.getElementById('b-disk');
-    const usedPct = d.total_gb > 0 ? Math.min(100, Math.round(100 * d.used_gb / d.total_gb)) : 0;
+    const calcPct = info => (info && info.total_gb > 0) ? Math.min(100, Math.round(100 * info.used_gb / info.total_gb)) : 0;
+    const usedPct = isSplitFs ? Math.max(calcPct(d.download), calcPct(d.completed)) : calcPct(d);
     dBar.style.width = usedPct + '%';
     dBar.className = usedPct > 92 ? 'red' : usedPct > 80 ? 'warn' : 'green';
 

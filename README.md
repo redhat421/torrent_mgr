@@ -12,9 +12,16 @@ A zero-dependency Python daemon that talks to a local Deluge server via `deluge-
   - `smallest-first` / `biggest-impact` — size-oriented ATor strategies.
 - **Exact Deluge Path Layout**: Adds torrents via:
   ```bash
+  # Default (single root: download_root unset or equal to completed_root):
   deluge-console -- add \
     -p /var/data/disks/140/anna/<group>/<source>/dl \
     -m /var/data/disks/140/anna/<group>/<source> \
+    /var/data/books/torrents/anna/<group>/<source>/<torrent>.torrent
+
+  # Separate roots (when download_root differs from completed_root):
+  deluge-console -- add \
+    -p <download_root>/<group>/<source> \
+    -m <completed_root>/<group>/<source> \
     /var/data/books/torrents/anna/<group>/<source>/<torrent>.torrent
   ```
 - **Dynamic Scaling**: Maintains a `min_concurrent_downloads..max_concurrent_downloads` window (default `5..20`) and scales up smoothly (with cooldown) whenever smoothed aggregate download speed is below `target_download_speed_mbps`.
@@ -22,7 +29,7 @@ A zero-dependency Python daemon that talks to a local Deluge server via `deluge-
 - **Seeding Limit Eviction & Dead/Critical Rescue Seeding (Never Deletes Completed Data)**: Automatically removes completed `Seeding` torrents (never interrupting `Moving`!) once they reach `seed_max_ratio` (default `1.0`) or `seed_max_time_hours` (default `24h`), or exceed `max_seeding_torrents` (default `50`), always keeping completed files intact on disk. When `prefer_rescue_seeding` is enabled *(default)*, `dead` (0-seeder) and `critical` (1–2 seeder) torrents are kept seeding past normal ratio/time limits, and any completed local copies on disk that turn `dead` or `critical` in ATor are automatically re-added in-place (`-p <move_dir> -m <move_dir>`) to resume seeding — preempting lower-priority `healthy`/`endangered` seeds if `max_seeding_torrents` is full.
 - **Safety Guards**:
   - Leaves unrelated / unmanaged Deluge torrents untouched (shown read-only in the UI).
-  - Checks disk space on `dest_base`, subtracting remaining bytes of in-flight downloads and preserving `min_free_disk_gb` (default `100 GB`).
+  - Checks disk space on `download_root` and `completed_root` (preserving `min_free_disk_gb`, default `100 GB`). When they are on different filesystems, both filesystems are checked using the tighter budget (remaining in-flight bytes on the download disk; full in-flight bytes on the completed disk).
   - Reads `.torrent` bencode `info.name` before adding to skip torrents whose completed data already exists in the `-m` folder.
   - Atomic crash-safe local JSON state (`state.json` via `tmp` + `fsync` + `os.replace`).
 - **Persistent Web Status Server & Logging**: Self-contained dark-mode UI (`http://127.0.0.1:8787/`) with live throughput SVG chart, active torrents, stall/seed timers, next-up ATor queue, history & retry controls, event log, live settings editor, and JSON API. Every event log entry is also emitted as an `INFO` log line (`torrent_mgr.events`), alongside a periodic `INFO` status summary every 15 minutes (`status_log_interval_seconds: 900`).
@@ -60,7 +67,9 @@ python3 run.py --help
 Common flags:
 - `-c, --config PATH` — JSON config file (default `config.json`)
 - `--torrents-root PATH` — local `.torrent` directory (default `/var/data/books/torrents/anna`)
-- `--dest-base PATH` — destination disk base path (default `/var/data/disks/140/anna`)
+- `--download-root PATH` — base directory for in-progress downloads (defaults to `completed_root` with `/dl` suffix; omits `/dl` when distinct)
+- `--completed-root PATH` — base directory for completed torrents (default `/var/data/disks/140/anna`)
+- `--dest-base PATH` — legacy alias for `--completed-root` (kept for backwards compatibility with existing `dest_base` configs)
 - `--state-file PATH` — local JSON state file (default `state.json`)
 - `--strategy NAME` — `critical-endangered`, `mixed-rescue`, `danger-first`, `anna-formula`, `smallest-first`, `biggest-impact`
 - `--include-dead` — include 0-seeder dead torrents
@@ -80,6 +89,8 @@ Common flags:
 | `GET` | `/api/health` | Healthcheck JSON |
 | `POST` | `/api/control/pause` | Pause automatic adding |
 | `POST` | `/api/control/resume` | Resume automatic adding |
+| `POST` | `/api/control/pause-deluge` | Pause all active torrents in Deluge (and suspend auto-adding until resumed) |
+| `POST` | `/api/control/resume-deluge` | Resume torrents paused in Deluge |
 | `POST` | `/api/control/cycle` | Trigger an immediate reconciliation cycle |
 | `POST` | `/api/control/refresh-ator` | Force-refresh ATor `swarm_triage.json` |
 | `POST` | `/api/config` | Update runtime-tunable settings (JSON body) |

@@ -143,6 +143,26 @@ class TestATorCatalog(unittest.TestCase):
             )
             self.assertEqual([c.btih for c in cands_off], ["1" * 40, "2" * 40, "3" * 40])
 
+            # Separate completed filesystem bound (max_total_size_gb):
+            # endang_75 needs 25 GB remaining on download disk (<= 30) but 100 GB total on completed disk:
+            # excluded when max_total_size_gb=80.0, included when max_total_size_gb=120.0.
+            cfg.prefer_partial_stalled = True
+            cands_comp_tight = cat.get_candidates(
+                excluded_btihs=set(),
+                max_size_gb=30.0,
+                max_total_size_gb=80.0,
+                partial_stalled=partials,
+            )
+            self.assertEqual([c.btih for c in cands_comp_tight], ["1" * 40])
+
+            cands_comp_ok = cat.get_candidates(
+                excluded_btihs=set(),
+                max_size_gb=30.0,
+                max_total_size_gb=120.0,
+                partial_stalled=partials,
+            )
+            self.assertEqual([c.btih for c in cands_comp_ok], ["3" * 40, "1" * 40])
+
     def test_refresh_304_on_cold_start_uses_cache_without_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
 from .config import Config
@@ -179,6 +180,59 @@ class DelugeConsoleClient:
         out = self._run(args)
         if "error removing torrent" in out.lower() or "error(s) occurred" in out.lower():
             raise DelugeError(f"Failed to remove torrent {torrent_id}: {out.strip()}")
+
+    def _validate_btihs(self, btihs: Iterable[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in btihs:
+            tid = str(raw).strip().lower()
+            if not BTIH_RE.fullmatch(tid):
+                raise ValueError(f"Invalid torrent ID: {raw!r}")
+            if tid not in seen:
+                seen.add(tid)
+                normalized.append(tid)
+        return normalized
+
+    def pause_torrents(self, btihs: Iterable[str], chunk_size: int = 200) -> list[str]:
+        """Pause one or more torrents by 40-char infohash.
+
+        Explicit torrent IDs are passed instead of `*` because Deluge 2.x's
+        `deluge-console -- pause *` calls `pause_session()` without returning
+        the Deferred, which causes `deluge-console` to hang until timeout.
+        """
+        torrent_ids = self._validate_btihs(btihs)
+        if not torrent_ids:
+            return []
+
+        step = max(1, int(chunk_size))
+        for i in range(0, len(torrent_ids), step):
+            chunk = torrent_ids[i : i + step]
+            args = ["pause", *chunk]
+            if self.config.dry_run:
+                log.info("[DRY RUN] Would run: %s", self._base_cmd() + ["--"] + args)
+                continue
+            self._run(args)
+        return torrent_ids
+
+    def resume_torrents(self, btihs: Iterable[str], chunk_size: int = 200) -> list[str]:
+        """Resume one or more torrents by 40-char infohash.
+
+        Explicit torrent IDs are passed instead of `*` to avoid the same
+        missing-Deferred hang bug in Deluge 2.x's `deluge-console -- resume *`.
+        """
+        torrent_ids = self._validate_btihs(btihs)
+        if not torrent_ids:
+            return []
+
+        step = max(1, int(chunk_size))
+        for i in range(0, len(torrent_ids), step):
+            chunk = torrent_ids[i : i + step]
+            args = ["resume", *chunk]
+            if self.config.dry_run:
+                log.info("[DRY RUN] Would run: %s", self._base_cmd() + ["--"] + args)
+                continue
+            self._run(args)
+        return torrent_ids
 
 
 def parse_size_bytes(text: str) -> int:

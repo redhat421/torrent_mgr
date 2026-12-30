@@ -1,2 +1,7 @@
+ator_cache.json
 state.json
 config.json
+**/__pycache__
+**/*.py[cod]
+*$py.class
+migrate_deluge_dl_paths.sh

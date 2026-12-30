@@ -31,7 +31,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--init-config", action="store_true", help="Write default config to --config and exit")
     p.add_argument("--torrents-root", help="Directory tree containing local Anna's Archive .torrent files")
-    p.add_argument("--dest-base", help="Base output directory on disk (e.g. /var/data/disks/140/anna)")
+    p.add_argument(
+        "--download-root",
+        help="Base directory for in-progress downloads (defaults to completed root with /dl suffix)",
+    )
+    p.add_argument(
+        "--completed-root",
+        help="Base directory for completed torrents (e.g. /var/data/disks/140/anna)",
+    )
+    p.add_argument(
+        "--dest-base",
+        help="Legacy alias for --completed-root (base output directory on disk)",
+    )
     p.add_argument("--state-file", help="Path to persistent local JSON state file")
     p.add_argument("--ator-cache-file", help="Path to local ATor swarm_triage.json cache file")
     p.add_argument("--strategy", choices=VALID_STRATEGIES, help="ATor torrent selection strategy")
@@ -70,6 +81,12 @@ def apply_cli_overrides(cfg: Config, args: argparse.Namespace) -> None:
         cfg.torrents_root = args.torrents_root
     if args.dest_base:
         cfg.dest_base = args.dest_base
+        if not args.completed_root:
+            cfg.completed_root = args.dest_base
+    if args.completed_root:
+        cfg.completed_root = args.completed_root
+    if args.download_root:
+        cfg.download_root = args.download_root
     if args.state_file:
         cfg.state_file = args.state_file
     if args.ator_cache_file:

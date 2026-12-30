@@ -1,6 +1,7 @@
 {
   "torrents_root": "/var/data/books/torrents/anna",
-  "dest_base": "/var/data/disks/140/anna",
+  "download_root": null,
+  "completed_root": "/var/data/disks/140/anna",
   "state_file": "state.json",
   "ator_cache_file": "ator_cache.json",
   "create_directories": true,

@@ -24,6 +24,8 @@ class FakeDelugeClient:
         self.upload_rate_bps: float = 0.0
         self.added_calls: list[tuple[str, str, str]] = []
         self.removed_calls: list[tuple[str, bool]] = []
+        self.paused_calls: list[list[str]] = []
+        self.resumed_calls: list[list[str]] = []
 
     def get_status(self) -> DelugeDaemonStatus:
         counts: dict[str, int] = {}
@@ -62,6 +64,29 @@ class FakeDelugeClient:
     def remove_torrent(self, btih: str, remove_data: bool = False) -> None:
         self.removed_calls.append((btih, remove_data))
         self.torrents.pop(btih, None)
+
+    def pause_torrents(self, btihs) -> list[str]:
+        ids = [str(b).strip().lower() for b in btihs]
+        if not ids:
+            return []
+        self.paused_calls.append(list(ids))
+        for btih in ids:
+            if btih in self.torrents:
+                self.torrents[btih].state = "Paused"
+                self.torrents[btih].download_rate_bps = 0.0
+                self.torrents[btih].upload_rate_bps = 0.0
+        return ids
+
+    def resume_torrents(self, btihs) -> list[str]:
+        ids = [str(b).strip().lower() for b in btihs]
+        if not ids:
+            return []
+        self.resumed_calls.append(list(ids))
+        for btih in ids:
+            if btih in self.torrents:
+                t = self.torrents[btih]
+                t.state = "Seeding" if t.is_finished else "Downloading"
+        return ids
 
 
 def _setup_env(td: str, **cfg_overrides):
@@ -611,6 +636,486 @@ class TestTorrentManager(unittest.TestCase):
                 # Next cycle within 24h cooldown does NOT re-add it
                 s3 = mgr.run_cycle(now=1500.0)
                 self.assertEqual(s3["rescue_resumed"], [])
+
+    def test_config_download_and_completed_root_resolution(self) -> None:
+        # Legacy dest_base only
+        c1 = Config(dest_base="/mnt/disk1/anna")
+        self.assertEqual(c1.effective_completed_root, "/mnt/disk1/anna")
+        self.assertEqual(c1.effective_download_root, "/mnt/disk1/anna")
+        self.assertFalse(c1.has_separate_download_root)
+
+        # download_root + legacy dest_base
+        c2 = Config(download_root="/mnt/nvme/dl", dest_base="/mnt/disk1/anna")
+        self.assertEqual(c2.effective_download_root, "/mnt/nvme/dl")
+        self.assertEqual(c2.effective_completed_root, "/mnt/disk1/anna")
+        self.assertTrue(c2.has_separate_download_root)
+
+        # completed_root overrides dest_base
+        c3 = Config(
+            download_root="/mnt/nvme/dl",
+            completed_root="/mnt/disk2/anna",
+            dest_base="/mnt/old/anna",
+        )
+        self.assertEqual(c3.effective_download_root, "/mnt/nvme/dl")
+        self.assertEqual(c3.effective_completed_root, "/mnt/disk2/anna")
+        self.assertTrue(c3.has_separate_download_root)
+
+        # completed_root only -> download falls back to completed_root
+        c4 = Config(completed_root="/mnt/disk2/anna")
+        self.assertEqual(c4.effective_download_root, "/mnt/disk2/anna")
+        self.assertEqual(c4.effective_completed_root, "/mnt/disk2/anna")
+        self.assertFalse(c4.has_separate_download_root)
+
+        # Equal roots (with trailing slash) -> treated as same root (keeps /dl)
+        c5 = Config(download_root="/mnt/disk2/anna/", completed_root="/mnt/disk2/anna")
+        self.assertFalse(c5.has_separate_download_root)
+
+        # Empty/whitespace strings treated as unset
+        c6 = Config(download_root="  ", completed_root="", dest_base="/mnt/disk1/anna")
+        self.assertIsNone(c6.download_root)
+        self.assertIsNone(c6.completed_root)
+        self.assertEqual(c6.effective_completed_root, "/mnt/disk1/anna")
+
+        # Missing both completed_root and dest_base fails validation
+        c_bad = Config(dest_base="", completed_root=None)
+        with self.assertRaises(ValueError):
+            c_bad.validate()
+
+        # config.example.json loads cleanly
+        example_cfg = Config.load(Path(__file__).resolve().parent.parent / "config.example.json")
+        self.assertIsNone(example_cfg.download_root)
+        self.assertEqual(example_cfg.effective_completed_root, "/var/data/disks/140/anna")
+
+    def test_cli_download_and_completed_root_flags(self) -> None:
+        from torrent_mgr.main import apply_cli_overrides, build_parser
+
+        parser = build_parser()
+        cfg = Config(dest_base="/old")
+        apply_cli_overrides(
+            cfg,
+            parser.parse_args(["--download-root", "/nvme/dl", "--completed-root", "/hdd/done"]),
+        )
+        self.assertEqual(cfg.effective_download_root, "/nvme/dl")
+        self.assertEqual(cfg.effective_completed_root, "/hdd/done")
+        self.assertTrue(cfg.has_separate_download_root)
+
+        # --dest-base overrides completed_root when --completed-root is not passed
+        apply_cli_overrides(cfg, parser.parse_args(["--dest-base", "/hdd/override"]))
+        self.assertEqual(cfg.effective_completed_root, "/hdd/override")
+        self.assertEqual(cfg.effective_download_root, "/nvme/dl")
+
+        # --completed-root wins if both --dest-base and --completed-root are passed
+        apply_cli_overrides(
+            cfg,
+            parser.parse_args(["--dest-base", "/hdd/legacy", "--completed-root", "/hdd/preferred"]),
+        )
+        self.assertEqual(cfg.effective_completed_root, "/hdd/preferred")
+
+    def test_separate_download_and_completed_root_paths_adoption_and_rescue(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dl_root = root / "nvme_dl"
+            comp_root = root / "hdd_completed"
+            dl_root.mkdir(parents=True, exist_ok=True)
+            comp_root.mkdir(parents=True, exist_ok=True)
+
+            mgr, deluge, state, ator, _dest = _setup_env(
+                td,
+                download_root=str(dl_root),
+                completed_root=str(comp_root),
+                min_concurrent_downloads=2,
+                max_concurrent_downloads=4,
+                max_adds_per_cycle=2,
+                prefer_rescue_seeding=True,
+                adopt_existing_in_dest_base=True,
+            )
+
+            # Pre-populate Deluge with:
+            # - b7 downloading under download_root (should be adopted!)
+            # - b8 seeding under completed_root (should be adopted!)
+            # - personal torrent elsewhere (must stay unmanaged!)
+            b7 = f"{7:040x}"
+            b8 = f"{8:040x}"
+            b9 = f"{9:040x}"
+            personal = "f" * 40
+            deluge.torrents[b7] = DelugeTorrent(
+                btih=b7,
+                name=f"{b7}.torrent",
+                state="Downloading",
+                progress=20.0,
+                total_size_bytes=10 * (1024**3),
+                total_done_bytes=2 * (1024**3),
+                download_location=str(dl_root / "managed_by_aa" / "academia_edu"),
+            )
+            deluge.torrents[b8] = DelugeTorrent(
+                btih=b8,
+                name=f"{b8}.torrent",
+                state="Seeding",
+                progress=100.0,
+                is_finished=True,
+                total_size_bytes=10 * (1024**3),
+                total_done_bytes=10 * (1024**3),
+                download_location=str(comp_root / "managed_by_aa" / "academia_edu"),
+            )
+            deluge.torrents[personal] = DelugeTorrent(
+                btih=personal,
+                name="other.iso",
+                state="Downloading",
+                download_location="/tmp/unrelated",
+            )
+
+            # Place a completed dead torrent (b9) on disk under completed_root -> should rescue seed in-place
+            ator.by_btih[b9].danger = "dead"
+            ator.by_btih[b9].live_seeders = 0
+            (comp_root / "managed_by_aa" / "academia_edu" / "root_9").mkdir(parents=True, exist_ok=True)
+
+            # Place partial data under download_root for candidate b0 -> must NOT be skipped as completed_on_disk
+            b0 = f"{0:040x}"
+            (dl_root / "managed_by_aa" / "academia_edu" / "root_0").mkdir(parents=True, exist_ok=True)
+
+            # Place completed data under completed_root for candidate b1 (endangered so not rescue-seeded)
+            # -> SHOULD be skipped as completed_on_disk
+            b1 = f"{1:040x}"
+            ator.by_btih[b1].danger = "endangered"
+            ator.by_btih[b1].live_seeders = 4
+            (comp_root / "managed_by_aa" / "academia_edu" / "root_1").mkdir(parents=True, exist_ok=True)
+
+            with patch("shutil.disk_usage", return_value=_fake_disk_usage(500.0)):
+                s1 = mgr.run_cycle(now=1000.0)
+
+            # Both b7 (in download_root) and b8 (in completed_root) were adopted; personal was not
+            self.assertIn(b7, state.torrents)
+            self.assertEqual(state.get_record(b7).status, "downloading")
+            self.assertIn(b8, state.torrents)
+            self.assertEqual(state.get_record(b8).status, "seeding")
+            self.assertNotIn(personal, state.torrents)
+
+            # Rescue resumed b9 directly from completed_root (both -p and -m point to completed_root)
+            self.assertEqual(s1["rescue_resumed"], [b9])
+            rescue_call = [c for c in deluge.added_calls if b9 in c[0]][0]
+            self.assertEqual(rescue_call[1], str(comp_root / "managed_by_aa" / "academia_edu"))
+            self.assertEqual(rescue_call[2], str(comp_root / "managed_by_aa" / "academia_edu"))
+
+            # Newly added torrent uses <download_root>/<group>/<source> (NO /dl!) and <completed_root>/<group>/<source>
+            self.assertEqual(len(s1["added"]), 1)  # b7 was already 1 active dl, min=2 -> adds 1
+            added_btih = s1["added"][0]
+            self.assertEqual(added_btih, b0)  # NOT skipped despite root_0 existing in download_root!
+            add_call = [c for c in deluge.added_calls if added_btih in c[0]][0]
+            self.assertEqual(add_call[1], str(dl_root / "managed_by_aa" / "academia_edu"))
+            self.assertEqual(add_call[2], str(comp_root / "managed_by_aa" / "academia_edu"))
+
+            # Verify equal download_root and completed_root still appends /dl
+            mgr.config.download_root = str(comp_root)
+            dl_same, move_same = mgr.torrent_paths(ator.by_btih[b0])
+            self.assertEqual(dl_same, comp_root / "managed_by_aa" / "academia_edu" / "dl")
+            self.assertEqual(move_same, comp_root / "managed_by_aa" / "academia_edu")
+
+    def test_separate_filesystem_disk_budgets_and_partial_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dl_root = root / "nvme_dl"
+            comp_root = root / "hdd_completed"
+            dl_root.mkdir(parents=True, exist_ok=True)
+            comp_root.mkdir(parents=True, exist_ok=True)
+
+            mgr, deluge, state, ator, _dest = _setup_env(
+                td,
+                download_root=str(dl_root),
+                completed_root=str(comp_root),
+                min_concurrent_downloads=3,
+                max_concurrent_downloads=5,
+                max_adds_per_cycle=2,
+                min_free_disk_gb=50.0,
+                prefer_rescue_seeding=False,
+            )
+
+            # Pre-seed 1 active download (10 GB total, 6 GB done -> 4 GB remaining)
+            from torrent_mgr.models import ManagedTorrentRecord
+
+            b9 = f"{9:040x}"
+            dl_path_9, move_path_9 = mgr.torrent_paths(ator.by_btih[b9])
+            deluge.torrents[b9] = DelugeTorrent(
+                btih=b9,
+                name=f"{b9}.torrent",
+                state="Downloading",
+                progress=60.0,
+                total_size_bytes=10 * (1024**3),
+                total_done_bytes=6 * (1024**3),
+                download_location=str(dl_path_9),
+            )
+            state.put_record(
+                ManagedTorrentRecord(
+                    btih=b9,
+                    name=f"{b9}.torrent",
+                    group="managed_by_aa",
+                    source="academia_edu",
+                    torrent_path=ator.by_btih[b9].local_torrent_path or "",
+                    download_path=str(dl_path_9),
+                    move_completed_path=str(move_path_9),
+                    data_size_gb=10.0,
+                    status="downloading",
+                    added_at=900.0,
+                    last_progress_at=950.0,
+                )
+            )
+
+            # Case A: Download disk is tighter (DL free 70 GB -> budget 70 - 4 - 50 = 16 GB;
+            # Completed free 500 GB -> budget 500 - 10 - 50 = 440 GB).
+            # Only ONE 10 GB torrent fits in the 16 GB DL budget!
+            def disk_usage_dl_tight(path):
+                if Path(path).resolve(strict=False) == dl_root.resolve(strict=False):
+                    return _fake_disk_usage(70.0)
+                return _fake_disk_usage(500.0)
+
+            with (
+                patch.object(TorrentManager, "_is_same_filesystem", return_value=False),
+                patch("shutil.disk_usage", side_effect=disk_usage_dl_tight),
+                self.assertLogs("torrent_mgr.manager", level="INFO") as cm,
+            ):
+                s_a = mgr.run_cycle(now=1000.0)
+
+            self.assertEqual(len(s_a["added"]), 1)
+            snap_a = mgr.get_snapshot()
+            disk_a = snap_a["disk"]
+            self.assertFalse(disk_a["same_filesystem"])
+            self.assertEqual(disk_a["limiting_disk"], "download")
+            self.assertAlmostEqual(disk_a["download"]["in_flight_gb"], 4.0)
+            self.assertAlmostEqual(disk_a["download"]["available_budget_gb"], 16.0)
+            self.assertAlmostEqual(disk_a["completed"]["in_flight_gb"], 10.0)
+            self.assertAlmostEqual(disk_a["completed"]["available_budget_gb"], 440.0)
+            self.assertAlmostEqual(disk_a["available_budget_gb"], 16.0)
+            # Periodic status log reports both disks
+            self.assertTrue(any("dl 70.0 GiB (budget 16.0) / completed 500.0 GiB (budget 440.0)" in m for m in cm.output))
+
+            # Case B: Completed disk is tighter + cross-fs Moving torrent counted on completed disk.
+            # Keep b9 Downloading (9 GB done -> 1 GB rem on DL, 10 GB full on completed),
+            # move newly added torrent into Moving state (0 GB on DL, 10 GB full on completed).
+            added_a = s_a["added"][0]
+            deluge.torrents[b9].total_done_bytes = 9 * (1024**3)
+            deluge.torrents[b9].progress = 90.0
+            deluge.torrents[added_a].state = "Moving"
+            deluge.torrents[added_a].progress = 100.0
+            deluge.torrents[added_a].is_finished = True
+            deluge.torrents[added_a].total_done_bytes = 10 * (1024**3)
+            deluge.torrents[added_a].download_location = str(dl_path_9)
+
+            # DL free 500 GB -> budget 500 - 1 - 50 = 449 GB
+            # Completed free 75 GB -> budget 75 - (10 + 10) - 50 = 5 GB (< 10 GB torrent -> 0 adds!)
+            def disk_usage_comp_tight(path):
+                if Path(path).resolve(strict=False) == dl_root.resolve(strict=False):
+                    return _fake_disk_usage(500.0)
+                return _fake_disk_usage(75.0)
+
+            with (
+                patch.object(TorrentManager, "_is_same_filesystem", return_value=False),
+                patch("shutil.disk_usage", side_effect=disk_usage_comp_tight),
+            ):
+                s_b = mgr.run_cycle(now=1050.0)
+
+            self.assertEqual(s_b["added"], [])
+            disk_b = mgr.get_snapshot()["disk"]
+            self.assertEqual(disk_b["limiting_disk"], "completed")
+            self.assertAlmostEqual(disk_b["download"]["in_flight_gb"], 1.0)
+            self.assertAlmostEqual(disk_b["completed"]["in_flight_gb"], 20.0)
+            self.assertAlmostEqual(disk_b["completed"]["available_budget_gb"], 5.0)
+            self.assertAlmostEqual(disk_b["available_budget_gb"], 5.0)
+
+            # Case C: Partial stalled resume across separate filesystems checks BOTH budgets:
+            # Make b5 a 100 GB stalled partial torrent (80 GB done on dl_root -> 20 GB rem on DL, 100 GB full on completed).
+            # Remove b9 & added_a from Deluge so in-flight is 0, and make other candidates too big or excluded.
+            deluge.torrents.clear()
+            b5 = f"{5:040x}"
+            ator.by_btih[b5].data_size_gb = 100.0
+            for i in range(10):
+                bi = f"{i:040x}"
+                if bi != b5:
+                    ator.by_btih[bi].data_size_gb = 500.0
+            dl_path_5, move_path_5 = mgr.torrent_paths(ator.by_btih[b5])
+            state.put_record(
+                ManagedTorrentRecord(
+                    btih=b5,
+                    name=f"{b5}.torrent",
+                    group="managed_by_aa",
+                    source="academia_edu",
+                    torrent_path=ator.by_btih[b5].local_torrent_path or "",
+                    download_path=str(dl_path_5),
+                    move_completed_path=str(move_path_5),
+                    data_size_gb=100.0,
+                    status="stalled_cooldown",
+                    cooldown_until=0.0,
+                    retry_count=1,
+                    last_progress_pct=80.0,
+                    last_done_bytes=80 * (1024**3),
+                    partial_data_kept=True,
+                )
+            )
+            mgr.config.min_concurrent_downloads = 1
+            mgr.config.max_concurrent_downloads = 1
+            mgr.config.max_adds_per_cycle = 1
+
+            # DL free 80 GB (budget 30 GB >= 20 GB rem), Completed free 130 GB (budget 80 GB < 100 GB full) -> NOT added!
+            def disk_usage_partial_comp_short(path):
+                if Path(path).resolve(strict=False) == dl_root.resolve(strict=False):
+                    return _fake_disk_usage(80.0)
+                return _fake_disk_usage(130.0)
+
+            with (
+                patch.object(TorrentManager, "_is_same_filesystem", return_value=False),
+                patch("shutil.disk_usage", side_effect=disk_usage_partial_comp_short),
+            ):
+                s_c1 = mgr.run_cycle(now=2000.0)
+            self.assertEqual(s_c1["added"], [])
+
+            # DL free 80 GB (budget 30 GB >= 20 GB rem), Completed free 170 GB (budget 120 GB >= 100 GB full) -> ADDED!
+            def disk_usage_partial_ok(path):
+                if Path(path).resolve(strict=False) == dl_root.resolve(strict=False):
+                    return _fake_disk_usage(80.0)
+                return _fake_disk_usage(170.0)
+
+            with (
+                patch.object(TorrentManager, "_is_same_filesystem", return_value=False),
+                patch("shutil.disk_usage", side_effect=disk_usage_partial_ok),
+            ):
+                s_c2 = mgr.run_cycle(now=2050.0)
+            self.assertEqual(s_c2["added"], [b5])
+            self.assertAlmostEqual(state.get_record(b5).last_progress_pct, 80.0)
+
+            # Case D: If download_root changes to a new path, stale partial record from old download_path
+            # is NOT treated as having partial bytes already on the new download_root.
+            deluge.torrents.clear()
+            new_dl_root = root / "nvme_dl_2"
+            new_dl_root.mkdir(parents=True, exist_ok=True)
+            mgr.config.download_root = str(new_dl_root)
+            rec5 = state.get_record(b5)
+            rec5.status = "stalled_cooldown"
+            rec5.cooldown_until = 0.0
+            rec5.partial_data_kept = True
+            rec5.last_progress_pct = 80.0
+            rec5.last_done_bytes = 80 * (1024**3)
+            # rec5.download_path still points to old dl_root!
+            # With 80 GB free (budget 30 GB) on new_dl_root, b5 needs full 100 GB -> must NOT fit!
+            def disk_usage_new_dl(path):
+                if Path(path).resolve(strict=False) == new_dl_root.resolve(strict=False):
+                    return _fake_disk_usage(80.0)
+                return _fake_disk_usage(500.0)
+
+            with (
+                patch.object(TorrentManager, "_is_same_filesystem", return_value=False),
+                patch("shutil.disk_usage", side_effect=disk_usage_new_dl),
+            ):
+                s_d = mgr.run_cycle(now=2100.0)
+            self.assertEqual(s_d["added"], [])
+
+    def test_pause_and_resume_deluge_suspends_adds_preserves_prepaused_and_resets_stall_timers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr, deluge, state, _ator, _dest = _setup_env(
+                td,
+                min_concurrent_downloads=2,
+                max_concurrent_downloads=4,
+                max_adds_per_cycle=2,
+                startup_grace_seconds=300,
+                zero_progress_stall_seconds=600,
+                stall_timeout_seconds=1200,
+                scale_up_cooldown_seconds=100,
+            )
+            # Pre-populate an unmanaged active torrent and an already-paused torrent
+            unmanaged_active = "e" * 40
+            prepaused_id = "f" * 40
+            deluge.torrents[unmanaged_active] = DelugeTorrent(
+                btih=unmanaged_active,
+                name="ubuntu.iso",
+                state="Downloading",
+                download_rate_bps=2 * (1024**2),
+                download_location="/home/nick/Downloads",
+            )
+            deluge.torrents[prepaused_id] = DelugeTorrent(
+                btih=prepaused_id,
+                name="already_paused.iso",
+                state="Paused",
+                download_location="/home/nick/Downloads",
+            )
+
+            with patch("shutil.disk_usage", return_value=_fake_disk_usage(500.0)):
+                s1 = mgr.run_cycle(now=1000.0)
+                self.assertEqual(len(s1["added"]), 2)
+                managed_ids = list(s1["added"])
+
+                # Pause Deluge: pauses managed + unmanaged active torrents, leaves already-paused untouched
+                res_pause = mgr.pause_deluge()
+                self.assertTrue(res_pause["deluge_paused"])
+                self.assertEqual(res_pause["paused_count"], 3)
+                self.assertTrue(state.deluge_paused)
+                self.assertCountEqual(state.deluge_paused_btihs, [*managed_ids, unmanaged_active])
+                self.assertEqual(deluge.torrents[managed_ids[0]].state, "Paused")
+                self.assertEqual(deluge.torrents[managed_ids[1]].state, "Paused")
+                self.assertEqual(deluge.torrents[unmanaged_active].state, "Paused")
+                self.assertEqual(deluge.torrents[prepaused_id].state, "Paused")
+
+                # Cycles far in the future while Deluge is paused MUST NOT add new torrents or evict paused ones
+                s_paused = mgr.run_cycle(now=10000.0)
+                self.assertEqual(s_paused["added"], [])
+                self.assertEqual(s_paused["removed_stalled"], [])
+                self.assertEqual(s_paused["removed_seeded"], [])
+                self.assertEqual(s_paused["rescue_resumed"], [])
+                snap = mgr.get_snapshot()
+                self.assertTrue(snap["deluge_paused"])
+                self.assertEqual(snap["scaling_note"], "Deluge paused by user")
+
+                # Resume Deluge at t=10050: resumes ONLY the 3 torrents we paused, keeping prepaused_id Paused
+                res_resume = mgr.resume_deluge(now=10050.0)
+                self.assertFalse(res_resume["deluge_paused"])
+                self.assertEqual(res_resume["resumed_count"], 3)
+                self.assertFalse(state.deluge_paused)
+                self.assertEqual(state.deluge_paused_btihs, [])
+                self.assertEqual(deluge.torrents[managed_ids[0]].state, "Downloading")
+                self.assertEqual(deluge.torrents[managed_ids[1]].state, "Downloading")
+                self.assertEqual(deluge.torrents[unmanaged_active].state, "Downloading")
+                self.assertEqual(deluge.torrents[prepaused_id].state, "Paused")
+
+                # Immediately after resume (t=10060, speed still 0): MUST NOT evict as stalled OR prematurely scale up!
+                s_after = mgr.run_cycle(now=10060.0)
+                self.assertEqual(s_after["removed_stalled"], [])
+                self.assertEqual(s_after["added"], [])
+
+                # Past scale_up_cooldown (t=10200, speed still 0 < target): normal scaling resumes
+                s_scale = mgr.run_cycle(now=10200.0)
+                self.assertEqual(len(s_scale["added"]), 2)
+
+    def test_pause_deluge_orthogonality_error_handling_and_external_resume_fallback(self) -> None:
+        from torrent_mgr.deluge_client import DelugeError
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr, deluge, state, _ator, _dest = _setup_env(
+                td, min_concurrent_downloads=1, max_concurrent_downloads=2, max_adds_per_cycle=1
+            )
+            with patch("shutil.disk_usage", return_value=_fake_disk_usage(500.0)):
+                s1 = mgr.run_cycle(now=1000.0)
+                b0 = s1["added"][0]
+
+                # Pause manager AND Deluge independently
+                mgr.pause()
+                mgr.pause_deluge()
+                self.assertTrue(state.paused)
+                self.assertTrue(state.deluge_paused)
+
+                # Resuming Deluge does NOT unpause manager
+                mgr.resume_deluge(now=1100.0)
+                self.assertFalse(state.deluge_paused)
+                self.assertTrue(state.paused)
+                s2 = mgr.run_cycle(now=1200.0)
+                self.assertEqual(s2["added"], [])
+
+                # DelugeError during pause_deluge does NOT flip state.deluge_paused to True
+                with patch.object(deluge, "pause_torrents", side_effect=DelugeError("rpc down")):
+                    with self.assertRaises(DelugeError):
+                        mgr.pause_deluge()
+                self.assertFalse(state.deluge_paused)
+
+                # Externally paused torrent resumed via resume_deluge fallback when deluge_paused_btihs is empty
+                deluge.torrents[b0].state = "Paused"
+                res = mgr.resume_deluge(now=1300.0)
+                self.assertEqual(res["resumed_count"], 1)
+                self.assertEqual(deluge.torrents[b0].state, "Downloading")
 
 
 if __name__ == "__main__":

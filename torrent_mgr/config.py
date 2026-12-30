@@ -65,6 +65,8 @@ class Config:
 
     # Paths
     torrents_root: str = "/var/data/books/torrents/anna"
+    download_root: str | None = None
+    completed_root: str | None = None
     dest_base: str = "/var/data/disks/140/anna"
     state_file: str = "state.json"
     ator_cache_file: str = "ator_cache.json"
@@ -139,7 +141,39 @@ class Config:
     max_events: int = 500
     max_metrics_points: int = 720
 
+    def __post_init__(self) -> None:
+        if self.download_root is not None:
+            self.download_root = str(self.download_root).strip() or None
+        if self.completed_root is not None:
+            self.completed_root = str(self.completed_root).strip() or None
+        self.dest_base = str(self.dest_base).strip() if self.dest_base is not None else ""
+
+    @property
+    def effective_completed_root(self) -> str:
+        """Resolved base directory for completed torrents (`completed_root`, falling back to `dest_base`)."""
+        if self.completed_root:
+            return self.completed_root
+        return self.dest_base
+
+    @property
+    def effective_download_root(self) -> str:
+        """Resolved base directory for active downloads (`download_root`, falling back to completed root)."""
+        if self.download_root:
+            return self.download_root
+        return self.effective_completed_root
+
+    @property
+    def has_separate_download_root(self) -> bool:
+        """Return True when download root and completed root resolve to distinct directories."""
+        dl = Path(self.effective_download_root).resolve(strict=False)
+        comp = Path(self.effective_completed_root).resolve(strict=False)
+        return dl != comp
+
     def validate(self) -> None:
+        if not self.effective_completed_root:
+            raise ValueError("completed_root (or dest_base) must be a non-empty path")
+        if not self.effective_download_root:
+            raise ValueError("download_root (or completed_root/dest_base) must be a non-empty path")
         if self.strategy not in VALID_STRATEGIES:
             raise ValueError(f"Invalid strategy {self.strategy!r}; must be one of {VALID_STRATEGIES}")
         if self.seed_limit_mode not in VALID_SEED_LIMIT_MODES:

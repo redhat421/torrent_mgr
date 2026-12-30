@@ -303,6 +303,7 @@ class ATorCatalog:
         max_size_gb: float | None = None,
         limit: int | None = None,
         partial_stalled: dict[str, tuple[float, float]] | None = None,
+        max_total_size_gb: float | None = None,
     ) -> list[ATorTorrent]:
         """Filter and rank eligible local torrents according to configured ATor strategy.
 
@@ -310,6 +311,9 @@ class ATorCatalog:
         `config.prefer_partial_stalled` is enabled, stalled torrents with kept partial
         data that qualify under the active strategy & filters are promoted ahead of
         fresh torrents (ordered by higher progress first, then strategy rank).
+
+        `max_size_gb` bounds remaining bytes needed (accounting for `done_gb`), while
+        `max_total_size_gb` bounds full torrent size (used for a separate completed filesystem).
         """
         cfg = self.config
         inc_groups = set(cfg.include_groups)
@@ -351,6 +355,8 @@ class ATorCatalog:
                 needed_gb = max(0.0, t.data_size_gb - done_gb)
                 if needed_gb > max_size_gb:
                     continue
+            if max_total_size_gb is not None and t.data_size_gb > max_total_size_gb:
+                continue
             pool.append(t)
 
         ranked = rank_candidates(

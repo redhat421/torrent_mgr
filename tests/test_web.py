@@ -44,12 +44,16 @@ class TestStatusWebServer(unittest.TestCase):
                         'id="btn-pause" class="action-btn" title="Pause torrent management (adding / removing) only"',
                         html,
                     )
+                    self.assertIn('id="btn-pause-deluge"', html)
+                    self.assertIn("toggleDelugePause", html)
+                    self.assertIn('id="k-disk-split"', html)
 
                 # GET /api/health
                 with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(health["ok"])
                     self.assertFalse(health["paused"])
+                    self.assertFalse(health["deluge_paused"])
 
                 # GET /api/status
                 with urllib.request.urlopen(f"{base}/api/status", timeout=5) as resp:
@@ -60,6 +64,11 @@ class TestStatusWebServer(unittest.TestCase):
                     self.assertIn("academia_edu", status["ator"]["available_sources"])
                     self.assertIn("managed_by_aa", status["ator"]["group_counts"])
                     self.assertIn("academia_edu", status["ator"]["source_counts"])
+                    self.assertIn("download_root", status["disk"])
+                    self.assertIn("completed_root", status["disk"])
+                    self.assertIn("same_filesystem", status["disk"])
+                    self.assertIn("download", status["disk"])
+                    self.assertIn("completed", status["disk"])
                     active_btih = status["active_torrents"][0]["btih"]
 
                 # POST /api/control/pause
@@ -67,6 +76,27 @@ class TestStatusWebServer(unittest.TestCase):
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     d = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(d["paused"])
+
+                # POST /api/control/pause-deluge & resume-deluge
+                req = urllib.request.Request(f"{base}/api/control/pause-deluge", data=b"{}", method="POST")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    d = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(d["ok"])
+                    self.assertTrue(d["deluge_paused"])
+                    self.assertEqual(d["paused_count"], 1)
+                    self.assertEqual(deluge.torrents[active_btih].state, "Paused")
+
+                with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(health["deluge_paused"])
+
+                req = urllib.request.Request(f"{base}/api/control/resume-deluge", data=b"{}", method="POST")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    d = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(d["ok"])
+                    self.assertFalse(d["deluge_paused"])
+                    self.assertEqual(d["resumed_count"], 1)
+                    self.assertEqual(deluge.torrents[active_btih].state, "Downloading")
 
                 # POST /api/config
                 payload = json.dumps(

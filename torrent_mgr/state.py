@@ -33,6 +33,8 @@ class StateStore:
         self._lock = threading.RLock()
 
         self.paused: bool = False
+        self.deluge_paused: bool = False
+        self.deluge_paused_btihs: list[str] = []
         self.created_at: float = time.time()
         self.last_cycle_at: float | None = None
         self.last_add_at: float = 0.0
@@ -78,6 +80,11 @@ class StateStore:
                 return
 
             self.paused = bool(data.get("paused", False))
+            self.deluge_paused = bool(data.get("deluge_paused", False))
+            raw_paused_btihs = data.get("deluge_paused_btihs") or []
+            self.deluge_paused_btihs = [
+                str(b).strip().lower() for b in raw_paused_btihs if str(b).strip()
+            ]
             self.created_at = float(data.get("created_at", self.created_at))
             self.last_cycle_at = data.get("last_cycle_at")
             self.last_add_at = float(data.get("last_add_at", 0.0))
@@ -115,6 +122,8 @@ class StateStore:
                 "saved_at": time.time(),
                 "created_at": self.created_at,
                 "paused": self.paused,
+                "deluge_paused": self.deluge_paused,
+                "deluge_paused_btihs": list(self.deluge_paused_btihs),
                 "last_cycle_at": self.last_cycle_at,
                 "last_add_at": self.last_add_at,
                 "last_ator_refresh_at": self.last_ator_refresh_at,

@@ -16,6 +16,8 @@ class TestStateStore(unittest.TestCase):
             path = Path(td) / "state.json"
             s1 = StateStore(path, max_events=5, max_metrics_points=3)
             s1.paused = True
+            s1.deluge_paused = True
+            s1.deluge_paused_btihs = ["a" * 40, "b" * 40]
             s1.stats["total_added"] = 7
             s1.put_record(
                 ManagedTorrentRecord(
@@ -40,6 +42,8 @@ class TestStateStore(unittest.TestCase):
 
             s2 = StateStore(path, max_events=5, max_metrics_points=3)
             self.assertTrue(s2.paused)
+            self.assertTrue(s2.deluge_paused)
+            self.assertEqual(s2.deluge_paused_btihs, ["a" * 40, "b" * 40])
             self.assertEqual(s2.stats["total_added"], 7)
             rec = s2.get_record("a" * 40)
             self.assertIsNotNone(rec)

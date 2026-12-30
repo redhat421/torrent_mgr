@@ -40,11 +40,20 @@ class TestStatusWebServer(unittest.TestCase):
                     self.assertIn('id="offline-splash"', html)
                     self.assertIn("dismissOfflineSplash", html)
                     self.assertIn("syncActionButtons", html)
+                    self.assertIn('id="pause-group" role="group" aria-label="Pause"', html)
                     self.assertIn(
                         'id="btn-pause" class="action-btn" title="Pause torrent management (adding / removing) only"',
                         html,
                     )
                     self.assertIn('id="btn-pause-deluge"', html)
+                    pause_group_start = html.index('id="pause-group"')
+                    pause_group_end = html.index("</div>\n    </div>", pause_group_start)
+                    pause_group_html = html[pause_group_start:pause_group_end]
+                    self.assertIn("<span>Pause</span>", pause_group_html)
+                    self.assertIn('id="btn-pause"', pause_group_html)
+                    self.assertIn(">Scheduler</button>", pause_group_html)
+                    self.assertIn('id="btn-pause-deluge"', pause_group_html)
+                    self.assertIn(">Deluge</button>", pause_group_html)
                     self.assertIn("toggleDelugePause", html)
                     self.assertIn('id="k-disk-split"', html)
 

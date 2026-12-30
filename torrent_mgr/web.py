@@ -221,6 +221,59 @@ header {
 .pill.err { color: var(--red); border-color: rgba(242,95,110,.4); background: rgba(242,95,110,.1); }
 .pill.info { color: var(--cyan); border-color: rgba(72,201,232,.4); background: rgba(72,201,232,.1); }
 .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pause-group {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 5px;
+  border-radius: 9px;
+  background: rgba(11, 15, 23, 0.72);
+  border: 1px solid #334361;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition: border-color .15s, background .15s, box-shadow .15s;
+}
+.pause-group.has-paused {
+  border-color: rgba(244, 191, 79, 0.55);
+  background: rgba(244, 191, 79, 0.08);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25), 0 0 0 1px rgba(244, 191, 79, 0.14);
+}
+.pause-group-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  user-select: none;
+  white-space: nowrap;
+}
+.pause-group.has-paused .pause-group-label {
+  color: var(--yellow);
+}
+.pause-group-icon { display: block; flex-shrink: 0; opacity: 0.85; }
+.pause-group-actions { display: inline-flex; align-items: center; gap: 5px; }
+.pause-group button {
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+.pause-group button.paused-active {
+  background: rgba(244, 191, 79, 0.18);
+  border-color: rgba(244, 191, 79, 0.55);
+  color: var(--yellow);
+}
+.pause-group button.paused-active:hover {
+  background: rgba(244, 191, 79, 0.28);
+  border-color: rgba(244, 191, 79, 0.75);
+}
+body.offline .pause-group { border-color: var(--border); }
+body.offline .pause-group-label { opacity: 0.45; }
 button, select, input {
   font: inherit; color: var(--text); background: var(--bg3);
   border: 1px solid var(--border); border-radius: 6px; padding: 6px 11px;
@@ -384,8 +437,19 @@ button.action-btn:disabled {
     <span class="pill" id="pill-poll">Last poll: —</span>
   </div>
   <div class="header-right">
-    <button id="btn-pause" class="action-btn" title="Pause torrent management (adding / removing) only" onclick="togglePause()">Pause</button>
-    <button id="btn-pause-deluge" class="action-btn" title="Pause all torrents in Deluge (and suspend auto-adding until resumed)" onclick="toggleDelugePause()">Pause Deluge</button>
+    <div class="pause-group" id="pause-group" role="group" aria-label="Pause">
+      <span class="pause-group-label" aria-hidden="true">
+        <svg class="pause-group-icon" width="10" height="10" viewBox="0 0 12 12" fill="currentColor">
+          <rect x="2" y="1.5" width="3" height="9" rx="0.8"/>
+          <rect x="7" y="1.5" width="3" height="9" rx="0.8"/>
+        </svg>
+        <span>Pause</span>
+      </span>
+      <div class="pause-group-actions">
+        <button id="btn-pause" class="action-btn" title="Pause torrent management (adding / removing) only" onclick="togglePause()">Scheduler</button>
+        <button id="btn-pause-deluge" class="action-btn" title="Pause all torrents in Deluge (and suspend auto-adding until resumed)" onclick="toggleDelugePause()">Deluge</button>
+      </div>
+    </div>
     <button class="action-btn" onclick="postAction('/api/control/cycle', {}, 'Triggered reconciliation cycle')">Run Cycle</button>
     <button class="action-btn" onclick="postAction('/api/control/refresh-ator', {}, 'Refreshed ATor swarm catalog')">Refresh ATor</button>
   </div>
@@ -1066,17 +1130,22 @@ async function refresh() {
       pill.textContent = 'Running'; pill.className = 'pill ok';
     }
     document.getElementById('pill-dry').style.display = s.dry_run ? '' : 'none';
+    const pauseGroup = document.getElementById('pause-group');
     const pauseBtn = document.getElementById('btn-pause');
-    pauseBtn.textContent = s.paused ? 'Resume' : 'Pause';
+    pauseBtn.textContent = s.paused ? 'Resume Scheduler' : 'Scheduler';
     pauseBtn.title = s.paused
       ? 'Resume torrent management (adding / removing) only'
       : 'Pause torrent management (adding / removing) only';
+    pauseBtn.classList.toggle('paused-active', Boolean(s.paused));
     const delugePauseBtn = document.getElementById('btn-pause-deluge');
-    delugePauseBtn.textContent = s.deluge_paused ? 'Resume Deluge' : 'Pause Deluge';
+    delugePauseBtn.textContent = s.deluge_paused ? 'Resume Deluge' : 'Deluge';
     delugePauseBtn.title = s.deluge_paused
       ? 'Resume torrents paused in Deluge'
       : 'Pause all torrents in Deluge (and suspend auto-adding until resumed)';
-    delugePauseBtn.classList.toggle('primary', Boolean(s.deluge_paused));
+    delugePauseBtn.classList.toggle('paused-active', Boolean(s.deluge_paused));
+    if (pauseGroup) {
+      pauseGroup.classList.toggle('has-paused', Boolean(s.paused || s.deluge_paused));
+    }
     document.getElementById('pill-poll').textContent = 'Poll: ' + fmtAgo(s.last_cycle_at) + ' (' + s.last_cycle_duration_ms + 'ms)';
     document.getElementById('pill-ator').textContent =
       'ATor: ' + (s.ator.local_matched || 0).toLocaleString() + '/' + (s.ator.total_rows || 0).toLocaleString() +

@@ -405,19 +405,21 @@ class TestTorrentManager(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             mgr, deluge, _state, ator, dest_base = _setup_env(
                 td,
-                min_concurrent_downloads=3,
-                max_concurrent_downloads=3,
-                max_adds_per_cycle=3,
+                min_concurrent_downloads=4,
+                max_concurrent_downloads=4,
+                max_adds_per_cycle=4,
                 prefer_other_aa=True,
             )
-            # Add two healthy other_aa torrents to the local torrents_root and ATor catalog
+            # Add other_aa torrents including a high-seeder healthy aa_derived_mirror_metadata torrent
             torrents_root = Path(mgr.config.torrents_root)
-            oa1 = "a" * 40
-            oa2 = "b" * 40
+            oa_misc = "a" * 40
+            oa_spot = "b" * 40
+            oa_meta = "c" * 40
             extra_rows = []
-            for btih, src, seeders, sz in (
-                (oa1, "aa_misc_data", 15, 5.0),
-                (oa2, "spotify", 25, 12.0),
+            for btih, src, danger, seeders, sz in (
+                (oa_misc, "aa_misc_data", "critical", 1, 5.0),
+                (oa_spot, "spotify", "healthy", 25, 12.0),
+                (oa_meta, "aa_derived_mirror_metadata", "healthy", 53, 18.0),
             ):
                 tfile = torrents_root / "other_aa" / src / f"{btih}.torrent"
                 tfile.parent.mkdir(parents=True, exist_ok=True)
@@ -434,7 +436,7 @@ class TestTorrentManager(unittest.TestCase):
                         "data_size_gb": sz,
                         "live_seeders": seeders,
                         "live_leechers": 2,
-                        "danger": "healthy",
+                        "danger": danger,
                         "anna_score": 20.0,
                         "trend": "stable",
                         "obsolete": False,
@@ -460,20 +462,28 @@ class TestTorrentManager(unittest.TestCase):
                 for r in ator.rows
             ]
             ator.refresh_local_index()
-            ator.load_from_payload({"stats": {"total": len(existing_raw) + 2}, "rows": existing_raw + extra_rows})
+            ator.load_from_payload(
+                {"stats": {"total": len(existing_raw) + len(extra_rows)}, "rows": existing_raw + extra_rows}
+            )
 
             with patch("shutil.disk_usage", return_value=_fake_disk_usage(500.0)):
                 summary = mgr.run_cycle(now=1000.0)
 
-            # First 2 slots filled by healthy other_aa torrents, 3rd falls through to critical managed_by_aa
-            self.assertEqual(len(summary["added"]), 3)
-            self.assertEqual(summary["added"][:2], [oa1, oa2])
-            self.assertEqual(ator.by_btih[summary["added"][2]].group, "managed_by_aa")
+            # Slot 1: aa_derived_mirror_metadata (even though healthy 53s), Slots 2-3: rest of other_aa, Slot 4: managed_by_aa
+            self.assertEqual(len(summary["added"]), 4)
+            self.assertEqual(summary["added"][:3], [oa_meta, oa_misc, oa_spot])
+            self.assertEqual(ator.by_btih[summary["added"][3]].group, "managed_by_aa")
             # Verify Deluge paths for other_aa
-            self.assertEqual(deluge.added_calls[0][1], str(dest_base / "other_aa" / "aa_misc_data" / "dl"))
-            self.assertEqual(deluge.added_calls[0][2], str(dest_base / "other_aa" / "aa_misc_data"))
-            self.assertEqual(deluge.added_calls[1][1], str(dest_base / "other_aa" / "spotify" / "dl"))
-            self.assertEqual(deluge.added_calls[1][2], str(dest_base / "other_aa" / "spotify"))
+            self.assertEqual(
+                deluge.added_calls[0][1], str(dest_base / "other_aa" / "aa_derived_mirror_metadata" / "dl")
+            )
+            self.assertEqual(
+                deluge.added_calls[0][2], str(dest_base / "other_aa" / "aa_derived_mirror_metadata")
+            )
+            self.assertEqual(deluge.added_calls[1][1], str(dest_base / "other_aa" / "aa_misc_data" / "dl"))
+            self.assertEqual(deluge.added_calls[1][2], str(dest_base / "other_aa" / "aa_misc_data"))
+            self.assertEqual(deluge.added_calls[2][1], str(dest_base / "other_aa" / "spotify" / "dl"))
+            self.assertEqual(deluge.added_calls[2][2], str(dest_base / "other_aa" / "spotify"))
 
     def test_periodic_status_log_every_15_mins(self) -> None:
         with tempfile.TemporaryDirectory() as td:

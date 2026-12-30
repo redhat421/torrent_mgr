@@ -10,7 +10,7 @@ A zero-dependency Python daemon that talks to a local Deluge server via `deluge-
   - `danger-first` — dead → critical → endangered → healthy.
   - `anna-formula` — supply-limited first, then lowest Anna seeding priority score.
   - `smallest-first` / `biggest-impact` — size-oriented ATor strategies.
-  - Optional `prefer_other_aa` (`--prefer-other-aa`) — strongly weights eligible `other_aa` torrents ahead of all other torrents while preserving strategy ordering within each tier.
+  - Optional `prefer_other_aa` (`--prefer-other-aa`) — strongly weights eligible `other_aa` torrents ahead of all other torrents (preferring `aa_derived_mirror_metadata` first inside `other_aa`) while preserving strategy ordering within each tier.
 - **Exact Deluge Path Layout**: Adds torrents via:
   ```bash
   # Default (single root: download_root unset or equal to completed_root):
@@ -74,7 +74,7 @@ Common flags:
 - `--state-file PATH` — local JSON state file (default `state.json`)
 - `--strategy NAME` — `critical-endangered`, `mixed-rescue`, `danger-first`, `anna-formula`, `smallest-first`, `biggest-impact`
 - `--include-dead` — include 0-seeder dead torrents
-- `--prefer-other-aa` / `--no-prefer-other-aa` — strongly prioritize eligible `other_aa` torrents ahead of all other torrents
+- `--prefer-other-aa` / `--no-prefer-other-aa` — strongly prioritize eligible `other_aa` torrents (`aa_derived_mirror_metadata` first) ahead of all other torrents
 - `--min-downloads N` / `--max-downloads N` — dynamic concurrency window
 - `--target-speed-mbps FLOAT` — target aggregate download speed in MiB/s
 - `--host HOST` / `--port PORT` — status webserver bind address (default `127.0.0.1:8787`)

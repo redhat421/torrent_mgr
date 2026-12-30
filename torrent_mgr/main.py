@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--prefer-other-aa",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Strongly prioritize eligible other_aa torrents ahead of all other torrents",
+        help="Strongly prioritize eligible other_aa torrents (aa_derived_mirror_metadata first) ahead of all other torrents",
     )
     p.add_argument("--min-downloads", type=int, help="Minimum concurrent active downloads")
     p.add_argument("--max-downloads", type=int, help="Maximum concurrent active downloads")

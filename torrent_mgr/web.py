@@ -1149,7 +1149,7 @@ function populateSettings(snap, force = false) {
     {k: 'skip_dead', label: 'Skip Dead Torrents (0 seeders)', type: 'checkbox'},
     {k: 'include_healthy_fallback', label: 'Fallback to Healthy (6+ seeders)', type: 'checkbox'},
     {k: 'prefer_partial_stalled', label: 'Prefer Partially Downloaded Stalled Torrents on Retry', type: 'checkbox'},
-    {k: 'prefer_other_aa', label: 'Strongly Weight other_aa Before Other Torrents', type: 'checkbox'},
+    {k: 'prefer_other_aa', label: 'Strongly Weight other_aa Before Other Torrents (aa_derived_mirror_metadata first)', type: 'checkbox'},
     {k: 'content_type', label: 'Content Type Filter', type: 'select', opts: meta.content_types || ['all','content','metadata']},
     {k: 'include_groups', label: 'Include Groups (check none to include all)', type: 'multiselect', opts: availGroups, counts: ator.group_counts || {}, emptyHint: 'all groups'},
     {k: 'exclude_groups', label: 'Exclude Groups', type: 'multiselect', opts: availGroups, counts: ator.group_counts || {}, emptyHint: 'none excluded'},

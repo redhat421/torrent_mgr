@@ -282,6 +282,8 @@ class TestATorCatalog(unittest.TestCase):
                 ("4" * 40, "other_healthy_lo.torrent", "other_aa", "spotify", "healthy", 7, 8, 20.0, 8.0),
                 ("5" * 40, "other_crit.torrent", "other_aa", "aa_misc_data", "critical", 2, 10, 50.0, 3.0),
                 ("6" * 40, "other_dead.torrent", "other_aa", "aa_derived_mirror_metadata", "dead", 0, 5, 5.0, -1.0),
+                ("7" * 40, "other_meta_healthy.torrent", "other_aa", "aa_derived_mirror_metadata", "healthy", 53, 84, 15.0, 40.0),
+                ("8" * 40, "other_meta_endang.torrent", "other_aa", "aa_derived_mirror_metadata", "endangered", 4, 2, 12.0, 12.0),
             ]
             raw_rows = []
             for btih, fname, grp, src, danger, s, l, sz, score in specs:
@@ -313,7 +315,7 @@ class TestATorCatalog(unittest.TestCase):
             cat = ATorCatalog(cfg)
             cat.load_from_payload({"stats": {"total": len(raw_rows)}, "rows": raw_rows})
 
-            # Disabled (default): managed_crit and ext_crit precede healthy other_aa torrents
+            # Disabled (default): normal strategy order (all critical, then endangered, then healthy)
             off_order = [c.name for c in cat.get_candidates(excluded_btihs=set())]
             self.assertEqual(
                 off_order,
@@ -321,18 +323,22 @@ class TestATorCatalog(unittest.TestCase):
                     "ext_crit.torrent",
                     "managed_crit.torrent",
                     "other_crit.torrent",
+                    "other_meta_endang.torrent",
                     "other_healthy_lo.torrent",
                     "other_healthy_hi.torrent",
+                    "other_meta_healthy.torrent",
                 ],
             )
 
-            # Enabled: ALL eligible other_aa torrents precede ALL other torrents (ranked by active strategy inside each tier)
-            # Dead other_aa torrent still excluded by skip_dead=True!
+            # Enabled: other_aa/aa_derived_mirror_metadata FIRST, then rest of other_aa, then all other groups!
+            # Dead aa_derived_mirror_metadata torrent still excluded by skip_dead=True.
             cfg.prefer_other_aa = True
             on_order = [c.name for c in cat.get_candidates(excluded_btihs=set())]
             self.assertEqual(
                 on_order,
                 [
+                    "other_meta_endang.torrent",
+                    "other_meta_healthy.torrent",
                     "other_crit.torrent",
                     "other_healthy_lo.torrent",
                     "other_healthy_hi.torrent",
@@ -342,10 +348,11 @@ class TestATorCatalog(unittest.TestCase):
             )
 
             # Interaction with prefer_partial_stalled=True:
-            # other_aa partial > other_aa fresh > non-other_aa partial > non-other_aa fresh
+            # within each tier (aa_derived_mirror_metadata -> other_aa rest -> non-other_aa), partials precede fresh
             partials = {
                 "1" * 40: (80.0, 8.0),  # managed_crit partial (80%)
                 "3" * 40: (40.0, 2.0),  # other_healthy_hi partial (40%)
+                "7" * 40: (25.0, 3.75),  # other_meta_healthy partial (25%)
             }
             partial_order = [
                 c.name for c in cat.get_candidates(excluded_btihs=set(), partial_stalled=partials)
@@ -353,19 +360,23 @@ class TestATorCatalog(unittest.TestCase):
             self.assertEqual(
                 partial_order,
                 [
-                    "other_healthy_hi.torrent",  # other_aa partial first
-                    "other_crit.torrent",        # remaining other_aa by strategy
+                    "other_meta_healthy.torrent",  # aa_derived_mirror_metadata partial first
+                    "other_meta_endang.torrent",   # remaining aa_derived_mirror_metadata
+                    "other_healthy_hi.torrent",    # rest of other_aa partial next
+                    "other_crit.torrent",          # remaining other_aa by strategy
                     "other_healthy_lo.torrent",
-                    "managed_crit.torrent",      # non-other_aa partial next
-                    "ext_crit.torrent",          # remaining non-other_aa
+                    "managed_crit.torrent",        # non-other_aa partial next
+                    "ext_crit.torrent",            # remaining non-other_aa
                 ],
             )
 
-            # Disk budget skips oversized other_aa torrent (50 GB) and still picks fitting other_aa torrents first
+            # Disk budget skips oversized other_aa torrent (50 GB) and still picks fitting aa_derived_mirror_metadata first
             budget_order = [c.name for c in cat.get_candidates(excluded_btihs=set(), max_size_gb=25.0)]
             self.assertEqual(
                 budget_order,
                 [
+                    "other_meta_endang.torrent",
+                    "other_meta_healthy.torrent",
                     "other_healthy_lo.torrent",
                     "other_healthy_hi.torrent",
                     "ext_crit.torrent",
@@ -373,20 +384,39 @@ class TestATorCatalog(unittest.TestCase):
                 ],
             )
 
-            # Hard filters (exclude_groups / include_healthy_fallback=False) are still respected
+            # Hard filters (include_healthy_fallback=False / exclude_sources / exclude_groups) are still respected
             cfg.include_healthy_fallback = False
             no_healthy = [c.name for c in cat.get_candidates(excluded_btihs=set())]
             self.assertEqual(
                 no_healthy,
-                ["other_crit.torrent", "ext_crit.torrent", "managed_crit.torrent"],
+                [
+                    "other_meta_endang.torrent",
+                    "other_crit.torrent",
+                    "ext_crit.torrent",
+                    "managed_crit.torrent",
+                ],
             )
 
             cfg.include_healthy_fallback = True
+            cfg.exclude_sources = ["aa_derived_mirror_metadata"]
+            excluded_meta = [c.name for c in cat.get_candidates(excluded_btihs=set())]
+            self.assertEqual(
+                excluded_meta,
+                [
+                    "other_crit.torrent",
+                    "other_healthy_lo.torrent",
+                    "other_healthy_hi.torrent",
+                    "ext_crit.torrent",
+                    "managed_crit.torrent",
+                ],
+            )
+
+            cfg.exclude_sources = []
             cfg.exclude_groups = ["other_aa"]
             excluded_other_aa = [c.name for c in cat.get_candidates(excluded_btihs=set())]
             self.assertEqual(excluded_other_aa, ["ext_crit.torrent", "managed_crit.torrent"])
 
-            # Verify prefer_other_aa across every ATor ranking strategy
+            # Verify tier ordering (aa_derived_mirror_metadata -> other_aa rest -> non-other_aa) across every ATor strategy
             cfg.exclude_groups = []
             eligible_rows = [r for r in cat.rows if r.danger != "dead"]
             for strat in (
@@ -398,13 +428,22 @@ class TestATorCatalog(unittest.TestCase):
                 "biggest-impact",
             ):
                 ranked = rank_candidates(eligible_rows, strategy=strat, skip_dead=True, prefer_other_aa=True)
-                self.assertEqual(len(ranked), 5, f"strategy={strat}")
+                self.assertEqual(len(ranked), 7, f"strategy={strat}")
                 self.assertEqual(
-                    [r.group for r in ranked],
-                    ["other_aa", "other_aa", "other_aa", "external", "managed_by_aa"]
-                    if ranked[3].group == "external"
-                    else ["other_aa", "other_aa", "other_aa", "managed_by_aa", "external"],
-                    f"strategy={strat} failed to rank all other_aa first",
+                    [(r.group, r.source == "aa_derived_mirror_metadata") for r in ranked[:5]],
+                    [
+                        ("other_aa", True),
+                        ("other_aa", True),
+                        ("other_aa", False),
+                        ("other_aa", False),
+                        ("other_aa", False),
+                    ],
+                    f"strategy={strat} failed to rank aa_derived_mirror_metadata first inside other_aa",
+                )
+                self.assertEqual(
+                    {r.group for r in ranked[5:]},
+                    {"external", "managed_by_aa"},
+                    f"strategy={strat} failed to place non-other_aa last",
                 )
 
     def test_bencode_root_name_parser(self) -> None:

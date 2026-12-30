@@ -22,6 +22,7 @@ from .models import ATorTorrent
 log = logging.getLogger(__name__)
 
 OTHER_AA_GROUP = "other_aa"
+OTHER_AA_PRIORITY_SOURCE = "aa_derived_mirror_metadata"
 
 DANGER_ORDER = {
     "dead": 0,
@@ -310,7 +311,8 @@ class ATorCatalog:
         """Filter and rank eligible local torrents according to configured ATor strategy.
 
         If `config.prefer_other_aa` is enabled, eligible torrents in the `other_aa`
-        group are strongly prioritized ahead of all other torrents (ranked internally
+        group are strongly prioritized ahead of all other torrents, preferring
+        `aa_derived_mirror_metadata` first within `other_aa` (ranked internally
         by the active strategy, with `prefer_partial_stalled` applied within each tier).
 
         If `partial_stalled` ({btih: (progress_pct, done_gb)}) is provided and
@@ -379,23 +381,31 @@ class ATorCatalog:
             return [t for _, t in promoted] + others
 
         if cfg.prefer_other_aa:
-            other_aa_pool = [t for t in pool if t.group == OTHER_AA_GROUP]
-            rest_pool = [t for t in pool if t.group != OTHER_AA_GROUP]
-            ranked = _promote_partials(
-                rank_candidates(
-                    other_aa_pool,
-                    strategy=cfg.strategy,
-                    skip_dead=cfg.skip_dead,
-                    include_healthy_fallback=cfg.include_healthy_fallback,
-                )
-            ) + _promote_partials(
-                rank_candidates(
-                    rest_pool,
-                    strategy=cfg.strategy,
-                    skip_dead=cfg.skip_dead,
-                    include_healthy_fallback=cfg.include_healthy_fallback,
-                )
+            tiers = (
+                [
+                    t
+                    for t in pool
+                    if t.group == OTHER_AA_GROUP and t.source == OTHER_AA_PRIORITY_SOURCE
+                ],
+                [
+                    t
+                    for t in pool
+                    if t.group == OTHER_AA_GROUP and t.source != OTHER_AA_PRIORITY_SOURCE
+                ],
+                [t for t in pool if t.group != OTHER_AA_GROUP],
             )
+            ranked = []
+            for tier_pool in tiers:
+                ranked.extend(
+                    _promote_partials(
+                        rank_candidates(
+                            tier_pool,
+                            strategy=cfg.strategy,
+                            skip_dead=cfg.skip_dead,
+                            include_healthy_fallback=cfg.include_healthy_fallback,
+                        )
+                    )
+                )
         else:
             ranked = _promote_partials(
                 rank_candidates(
@@ -433,20 +443,39 @@ def rank_candidates(
         return []
 
     if prefer_other_aa:
-        other_aa = [t for t in candidates if t.group == OTHER_AA_GROUP]
+        other_aa_meta = [
+            t
+            for t in candidates
+            if t.group == OTHER_AA_GROUP and t.source == OTHER_AA_PRIORITY_SOURCE
+        ]
+        other_aa_rest = [
+            t
+            for t in candidates
+            if t.group == OTHER_AA_GROUP and t.source != OTHER_AA_PRIORITY_SOURCE
+        ]
         rest = [t for t in candidates if t.group != OTHER_AA_GROUP]
-        return rank_candidates(
-            other_aa,
-            strategy=strategy,
-            skip_dead=skip_dead,
-            include_healthy_fallback=include_healthy_fallback,
-            prefer_other_aa=False,
-        ) + rank_candidates(
-            rest,
-            strategy=strategy,
-            skip_dead=skip_dead,
-            include_healthy_fallback=include_healthy_fallback,
-            prefer_other_aa=False,
+        return (
+            rank_candidates(
+                other_aa_meta,
+                strategy=strategy,
+                skip_dead=skip_dead,
+                include_healthy_fallback=include_healthy_fallback,
+                prefer_other_aa=False,
+            )
+            + rank_candidates(
+                other_aa_rest,
+                strategy=strategy,
+                skip_dead=skip_dead,
+                include_healthy_fallback=include_healthy_fallback,
+                prefer_other_aa=False,
+            )
+            + rank_candidates(
+                rest,
+                strategy=strategy,
+                skip_dead=skip_dead,
+                include_healthy_fallback=include_healthy_fallback,
+                prefer_other_aa=False,
+            )
         )
 
     if strategy == "critical-endangered":

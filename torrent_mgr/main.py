@@ -48,6 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ator-cache-file", help="Path to local ATor swarm_triage.json cache file")
     p.add_argument("--strategy", choices=VALID_STRATEGIES, help="ATor torrent selection strategy")
     p.add_argument("--include-dead", action="store_true", help="Include 0-seeder dead torrents")
+    p.add_argument(
+        "--prefer-other-aa",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Strongly prioritize eligible other_aa torrents ahead of all other torrents",
+    )
     p.add_argument("--min-downloads", type=int, help="Minimum concurrent active downloads")
     p.add_argument("--max-downloads", type=int, help="Maximum concurrent active downloads")
     p.add_argument("--target-speed-mbps", type=float, help="Target aggregate download speed in MiB/s")
@@ -92,6 +98,8 @@ def apply_cli_overrides(cfg: Config, args: argparse.Namespace) -> None:
         cfg.strategy = args.strategy
     if args.include_dead:
         cfg.skip_dead = False
+    if args.prefer_other_aa is not None:
+        cfg.prefer_other_aa = args.prefer_other_aa
     if args.min_downloads is not None:
         cfg.min_concurrent_downloads = args.min_downloads
     if args.max_downloads is not None:

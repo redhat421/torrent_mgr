@@ -23,6 +23,7 @@
   "skip_dead": true,
   "include_healthy_fallback": true,
   "prefer_partial_stalled": true,
+  "prefer_other_aa": false,
   "content_type": "all",
   "include_groups": [],
   "exclude_groups": [],

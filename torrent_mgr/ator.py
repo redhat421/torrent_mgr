@@ -21,6 +21,8 @@ from .models import ATorTorrent
 
 log = logging.getLogger(__name__)
 
+OTHER_AA_GROUP = "other_aa"
+
 DANGER_ORDER = {
     "dead": 0,
     "critical": 1,
@@ -307,6 +309,10 @@ class ATorCatalog:
     ) -> list[ATorTorrent]:
         """Filter and rank eligible local torrents according to configured ATor strategy.
 
+        If `config.prefer_other_aa` is enabled, eligible torrents in the `other_aa`
+        group are strongly prioritized ahead of all other torrents (ranked internally
+        by the active strategy, with `prefer_partial_stalled` applied within each tier).
+
         If `partial_stalled` ({btih: (progress_pct, done_gb)}) is provided and
         `config.prefer_partial_stalled` is enabled, stalled torrents with kept partial
         data that qualify under the active strategy & filters are promoted ahead of
@@ -359,22 +365,46 @@ class ATorCatalog:
                 continue
             pool.append(t)
 
-        ranked = rank_candidates(
-            pool,
-            strategy=cfg.strategy,
-            skip_dead=cfg.skip_dead,
-            include_healthy_fallback=cfg.include_healthy_fallback,
-        )
-        if cfg.prefer_partial_stalled and partials:
+        def _promote_partials(items: list[ATorTorrent]) -> list[ATorTorrent]:
+            if not (cfg.prefer_partial_stalled and partials):
+                return items
             promoted: list[tuple[int, ATorTorrent]] = []
             others: list[ATorTorrent] = []
-            for idx, t in enumerate(ranked):
+            for idx, t in enumerate(items):
                 if t.btih in partials:
                     promoted.append((idx, t))
                 else:
                     others.append(t)
             promoted.sort(key=lambda item: (-partials[item[1].btih][0], item[0]))
-            ranked = [t for _, t in promoted] + others
+            return [t for _, t in promoted] + others
+
+        if cfg.prefer_other_aa:
+            other_aa_pool = [t for t in pool if t.group == OTHER_AA_GROUP]
+            rest_pool = [t for t in pool if t.group != OTHER_AA_GROUP]
+            ranked = _promote_partials(
+                rank_candidates(
+                    other_aa_pool,
+                    strategy=cfg.strategy,
+                    skip_dead=cfg.skip_dead,
+                    include_healthy_fallback=cfg.include_healthy_fallback,
+                )
+            ) + _promote_partials(
+                rank_candidates(
+                    rest_pool,
+                    strategy=cfg.strategy,
+                    skip_dead=cfg.skip_dead,
+                    include_healthy_fallback=cfg.include_healthy_fallback,
+                )
+            )
+        else:
+            ranked = _promote_partials(
+                rank_candidates(
+                    pool,
+                    strategy=cfg.strategy,
+                    skip_dead=cfg.skip_dead,
+                    include_healthy_fallback=cfg.include_healthy_fallback,
+                )
+            )
 
         if limit is not None:
             return ranked[:limit]
@@ -396,10 +426,28 @@ def rank_candidates(
     strategy: str = "critical-endangered",
     skip_dead: bool = True,
     include_healthy_fallback: bool = True,
+    prefer_other_aa: bool = False,
 ) -> list[ATorTorrent]:
     """Rank candidate ATorTorrent rows using ATor's strategies (deterministic)."""
     if not candidates:
         return []
+
+    if prefer_other_aa:
+        other_aa = [t for t in candidates if t.group == OTHER_AA_GROUP]
+        rest = [t for t in candidates if t.group != OTHER_AA_GROUP]
+        return rank_candidates(
+            other_aa,
+            strategy=strategy,
+            skip_dead=skip_dead,
+            include_healthy_fallback=include_healthy_fallback,
+            prefer_other_aa=False,
+        ) + rank_candidates(
+            rest,
+            strategy=strategy,
+            skip_dead=skip_dead,
+            include_healthy_fallback=include_healthy_fallback,
+            prefer_other_aa=False,
+        )
 
     if strategy == "critical-endangered":
         allowed = {"critical", "endangered"}

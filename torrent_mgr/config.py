@@ -25,6 +25,7 @@ RUNTIME_TUNABLE_KEYS = {
     "skip_dead",
     "include_healthy_fallback",
     "prefer_partial_stalled",
+    "prefer_other_aa",
     "content_type",
     "include_groups",
     "exclude_groups",
@@ -91,6 +92,7 @@ class Config:
     skip_dead: bool = True
     include_healthy_fallback: bool = True
     prefer_partial_stalled: bool = True
+    prefer_other_aa: bool = False
     content_type: str = "all"  # all | content | metadata
     include_groups: list[str] = field(default_factory=list)
     exclude_groups: list[str] = field(default_factory=list)

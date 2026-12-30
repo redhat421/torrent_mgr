@@ -39,6 +39,7 @@ class TestStatusWebServer(unittest.TestCase):
                     self.assertIn("Deluge ATor Manager", html)
                     self.assertIn("renderMultiselect", html)
                     self.assertIn("exclude_groups", html)
+                    self.assertIn("prefer_other_aa", html)
                     self.assertIn('id="offline-splash"', html)
                     self.assertIn("dismissOfflineSplash", html)
                     self.assertIn("syncActionButtons", html)
@@ -117,6 +118,7 @@ class TestStatusWebServer(unittest.TestCase):
                     {
                         "max_concurrent_downloads": 12,
                         "strategy": "mixed-rescue",
+                        "prefer_other_aa": True,
                         "remove_zero_byte_data": True,
                         "include_groups": ["managed_by_aa"],
                         "exclude_groups": ["external"],
@@ -134,6 +136,8 @@ class TestStatusWebServer(unittest.TestCase):
                     d = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(d["applied"]["max_concurrent_downloads"], 12)
                     self.assertEqual(d["applied"]["strategy"], "mixed-rescue")
+                    self.assertTrue(d["applied"]["prefer_other_aa"])
+                    self.assertTrue(d["config"]["prefer_other_aa"])
                     self.assertTrue(d["applied"]["remove_zero_byte_data"])
                     self.assertEqual(d["applied"]["include_groups"], ["managed_by_aa"])
                     self.assertEqual(d["applied"]["exclude_groups"], ["external"])

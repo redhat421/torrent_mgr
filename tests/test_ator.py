@@ -272,6 +272,141 @@ class TestATorCatalog(unittest.TestCase):
         r_big = rank_candidates(rows, strategy="biggest-impact", skip_dead=True)
         self.assertEqual(r_big[0].name, "crit_bleed")  # supply-limited + critical
 
+    def test_prefer_other_aa_prioritizes_other_aa_before_all_other_torrents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            specs = [
+                ("1" * 40, "managed_crit.torrent", "managed_by_aa", "academia_edu", "critical", 1, 5, 10.0, 1.0),
+                ("2" * 40, "ext_crit.torrent", "external", "scihub", "critical", 1, 3, 10.0, 2.0),
+                ("3" * 40, "other_healthy_hi.torrent", "other_aa", "aa_misc_data", "healthy", 15, 2, 5.0, 15.0),
+                ("4" * 40, "other_healthy_lo.torrent", "other_aa", "spotify", "healthy", 7, 8, 20.0, 8.0),
+                ("5" * 40, "other_crit.torrent", "other_aa", "aa_misc_data", "critical", 2, 10, 50.0, 3.0),
+                ("6" * 40, "other_dead.torrent", "other_aa", "aa_derived_mirror_metadata", "dead", 0, 5, 5.0, -1.0),
+            ]
+            raw_rows = []
+            for btih, fname, grp, src, danger, s, l, sz, score in specs:
+                p = root / grp / src / fname
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"d4:infod4:name4:testee")
+                raw_rows.append(
+                    _make_row(
+                        btih,
+                        fname,
+                        group=grp,
+                        source=src,
+                        danger=danger,
+                        live_seeders=s,
+                        live_leechers=l,
+                        size_gb=sz,
+                        anna_score=score,
+                    )
+                )
+
+            cfg = Config(
+                torrents_root=str(root),
+                strategy="critical-endangered",
+                skip_dead=True,
+                include_healthy_fallback=True,
+                prefer_partial_stalled=True,
+                prefer_other_aa=False,
+            )
+            cat = ATorCatalog(cfg)
+            cat.load_from_payload({"stats": {"total": len(raw_rows)}, "rows": raw_rows})
+
+            # Disabled (default): managed_crit and ext_crit precede healthy other_aa torrents
+            off_order = [c.name for c in cat.get_candidates(excluded_btihs=set())]
+            self.assertEqual(
+                off_order,
+                [
+                    "ext_crit.torrent",
+                    "managed_crit.torrent",
+                    "other_crit.torrent",
+                    "other_healthy_lo.torrent",
+                    "other_healthy_hi.torrent",
+                ],
+            )
+
+            # Enabled: ALL eligible other_aa torrents precede ALL other torrents (ranked by active strategy inside each tier)
+            # Dead other_aa torrent still excluded by skip_dead=True!
+            cfg.prefer_other_aa = True
+            on_order = [c.name for c in cat.get_candidates(excluded_btihs=set())]
+            self.assertEqual(
+                on_order,
+                [
+                    "other_crit.torrent",
+                    "other_healthy_lo.torrent",
+                    "other_healthy_hi.torrent",
+                    "ext_crit.torrent",
+                    "managed_crit.torrent",
+                ],
+            )
+
+            # Interaction with prefer_partial_stalled=True:
+            # other_aa partial > other_aa fresh > non-other_aa partial > non-other_aa fresh
+            partials = {
+                "1" * 40: (80.0, 8.0),  # managed_crit partial (80%)
+                "3" * 40: (40.0, 2.0),  # other_healthy_hi partial (40%)
+            }
+            partial_order = [
+                c.name for c in cat.get_candidates(excluded_btihs=set(), partial_stalled=partials)
+            ]
+            self.assertEqual(
+                partial_order,
+                [
+                    "other_healthy_hi.torrent",  # other_aa partial first
+                    "other_crit.torrent",        # remaining other_aa by strategy
+                    "other_healthy_lo.torrent",
+                    "managed_crit.torrent",      # non-other_aa partial next
+                    "ext_crit.torrent",          # remaining non-other_aa
+                ],
+            )
+
+            # Disk budget skips oversized other_aa torrent (50 GB) and still picks fitting other_aa torrents first
+            budget_order = [c.name for c in cat.get_candidates(excluded_btihs=set(), max_size_gb=25.0)]
+            self.assertEqual(
+                budget_order,
+                [
+                    "other_healthy_lo.torrent",
+                    "other_healthy_hi.torrent",
+                    "ext_crit.torrent",
+                    "managed_crit.torrent",
+                ],
+            )
+
+            # Hard filters (exclude_groups / include_healthy_fallback=False) are still respected
+            cfg.include_healthy_fallback = False
+            no_healthy = [c.name for c in cat.get_candidates(excluded_btihs=set())]
+            self.assertEqual(
+                no_healthy,
+                ["other_crit.torrent", "ext_crit.torrent", "managed_crit.torrent"],
+            )
+
+            cfg.include_healthy_fallback = True
+            cfg.exclude_groups = ["other_aa"]
+            excluded_other_aa = [c.name for c in cat.get_candidates(excluded_btihs=set())]
+            self.assertEqual(excluded_other_aa, ["ext_crit.torrent", "managed_crit.torrent"])
+
+            # Verify prefer_other_aa across every ATor ranking strategy
+            cfg.exclude_groups = []
+            eligible_rows = [r for r in cat.rows if r.danger != "dead"]
+            for strat in (
+                "critical-endangered",
+                "mixed-rescue",
+                "danger-first",
+                "anna-formula",
+                "smallest-first",
+                "biggest-impact",
+            ):
+                ranked = rank_candidates(eligible_rows, strategy=strat, skip_dead=True, prefer_other_aa=True)
+                self.assertEqual(len(ranked), 5, f"strategy={strat}")
+                self.assertEqual(
+                    [r.group for r in ranked],
+                    ["other_aa", "other_aa", "other_aa", "external", "managed_by_aa"]
+                    if ranked[3].group == "external"
+                    else ["other_aa", "other_aa", "other_aa", "managed_by_aa", "external"],
+                    f"strategy={strat} failed to rank all other_aa first",
+                )
+
     def test_bencode_root_name_parser(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "test.torrent"

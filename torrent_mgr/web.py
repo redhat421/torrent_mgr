@@ -1003,9 +1003,10 @@ function renderCandidates(rows) {
     tb.innerHTML = '<tr><td colspan="11" class="empty">No eligible local ATor candidates match current filters &amp; disk budget.</td></tr>';
     return;
   }
+  const preferOtherAa = Boolean(lastSnap?.config?.prefer_other_aa);
   tb.innerHTML = rows.map((c, idx) => `<tr>
     <td class="mono">${idx + 1}</td>
-    <td><span class="badge b-${esc(c.danger)}">${esc(c.danger)}</span>${c.is_partial_resume ? ` <span class="badge b-pinned">resume ${Number(c.partial_progress_pct).toFixed(1)}%</span>` : ''}</td>
+    <td><span class="badge b-${esc(c.danger)}">${esc(c.danger)}</span>${preferOtherAa && c.group === 'other_aa' ? ' <span class="badge b-Moving">other_aa</span>' : ''}${c.is_partial_resume ? ` <span class="badge b-pinned">resume ${Number(c.partial_progress_pct).toFixed(1)}%</span>` : ''}</td>
     <td class="mono">${c.live_seeders}</td>
     <td class="mono">${c.live_leechers}</td>
     <td>${esc(c.trend)}</td>
@@ -1148,6 +1149,7 @@ function populateSettings(snap, force = false) {
     {k: 'skip_dead', label: 'Skip Dead Torrents (0 seeders)', type: 'checkbox'},
     {k: 'include_healthy_fallback', label: 'Fallback to Healthy (6+ seeders)', type: 'checkbox'},
     {k: 'prefer_partial_stalled', label: 'Prefer Partially Downloaded Stalled Torrents on Retry', type: 'checkbox'},
+    {k: 'prefer_other_aa', label: 'Strongly Weight other_aa Before Other Torrents', type: 'checkbox'},
     {k: 'content_type', label: 'Content Type Filter', type: 'select', opts: meta.content_types || ['all','content','metadata']},
     {k: 'include_groups', label: 'Include Groups (check none to include all)', type: 'multiselect', opts: availGroups, counts: ator.group_counts || {}, emptyHint: 'all groups'},
     {k: 'exclude_groups', label: 'Exclude Groups', type: 'multiselect', opts: availGroups, counts: ator.group_counts || {}, emptyHint: 'none excluded'},
@@ -1366,7 +1368,10 @@ async function refresh() {
     document.getElementById('k-stalled').textContent = (s.stats.total_removed_stalled || 0).toLocaleString();
     document.getElementById('k-seeded-rm').textContent = (s.stats.total_removed_seeded || 0).toLocaleString();
     document.getElementById('k-pool').textContent = (s.counts.eligible_candidates || 0).toLocaleString();
-    document.getElementById('k-strategy').textContent = s.config.strategy + (s.config.skip_dead ? ', skip-dead' : '');
+    document.getElementById('k-strategy').textContent =
+      s.config.strategy +
+      (s.config.skip_dead ? ', skip-dead' : '') +
+      (s.config.prefer_other_aa ? ', prefer-other-aa' : '');
 
     renderChart(s.metrics_history);
     renderActive(s.active_torrents || []);
